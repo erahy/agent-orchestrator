@@ -1,0 +1,153 @@
+"""Domain models shared by the planner, workers, judge and synthesizer.
+
+All models are frozen and reject unknown fields. Rejecting extras makes model output that drifts
+from the contract fail loudly, and it yields JSON schemas with ``additionalProperties: false``,
+which vendor structured-output modes require.
+
+Graph-level plan checks (unknown dependencies, self-dependencies, cycles, duplicate task ids)
+live in :mod:`orchestrator.planning.dependencies`, not here, so a schema-valid but
+structurally broken plan can still be represented and reported precisely.
+"""
+
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Annotated, Self
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
+
+TaskId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")]
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class TaskStatus(StrEnum):
+    """Lifecycle of one task.
+
+    ``pending -> running -> succeeded | failed``; a failed task becomes ``retrying`` (scheduled
+    for another attempt, then ``running`` again) or ``abandoned`` (no further attempts).
+    ``succeeded`` and ``abandoned`` are terminal.
+    """
+
+    PENDING = "pending"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    RETRYING = "retrying"
+    ABANDONED = "abandoned"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in (TaskStatus.SUCCEEDED, TaskStatus.ABANDONED)
+
+
+class Task(_Model):
+    id: TaskId
+    title: NonEmptyStr
+    instructions: NonEmptyStr
+    depends_on: tuple[TaskId, ...] = ()
+    required_tools: tuple[NonEmptyStr, ...] = Field(
+        default=(), description="Tools the worker for this task may call; it gets no others."
+    )
+    context_keys: tuple[NonEmptyStr, ...] = Field(
+        default=(), description="Keys of shared context (e.g. upstream results) the worker needs."
+    )
+
+    @field_validator("depends_on", "required_tools", "context_keys")
+    @classmethod
+    def _no_duplicate_entries(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        duplicates = sorted({value for value in values if values.count(value) > 1})
+        if duplicates:
+            raise ValueError(f"duplicate entries: {', '.join(duplicates)}")
+        return values
+
+
+class Plan(_Model):
+    objective: NonEmptyStr
+    tasks: tuple[Task, ...] = Field(min_length=1)
+
+
+class WorkerResult(_Model):
+    """Accepted structured output of one worker attempt.
+
+    ``task_id`` and ``attempt`` are set by the orchestrator, not by the model.
+    """
+
+    task_id: TaskId
+    attempt: int = Field(ge=1)
+    summary: NonEmptyStr
+    data: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class FailureKind(StrEnum):
+    EXCEPTION = "exception"
+    TIMEOUT = "timeout"
+    INVALID_OUTPUT = "invalid_output"
+
+
+class TaskFailure(_Model):
+    task_id: TaskId
+    attempt: int = Field(ge=1)
+    kind: FailureKind
+    error_type: NonEmptyStr = Field(description="Exception class name, e.g. 'TimeoutError'.")
+    message: str
+    timestamp: datetime = Field(default_factory=utc_now)
+
+
+class PlannerFailureKind(StrEnum):
+    EXCEPTION = "exception"
+    INVALID_OUTPUT = "invalid_output"
+    """The model's response did not validate against the Plan schema."""
+    INVALID_PLAN = "invalid_plan"
+    """The response was a schema-valid Plan whose dependency graph is broken."""
+
+
+class PlannerFailure(_Model):
+    attempt: int = Field(ge=1)
+    kind: PlannerFailureKind
+    error_type: NonEmptyStr
+    message: str
+    details: tuple[str, ...] = ()
+    timestamp: datetime = Field(default_factory=utc_now)
+
+
+class Verdict(StrEnum):
+    ACCEPT = "accept"
+    REVISE = "revise"
+    """Run the task again with the judge's reasons as feedback."""
+    RETRY = "retry"
+    """Run the task again unchanged (e.g. the attempt looks transiently broken)."""
+
+
+class JudgeVerdict(_Model):
+    task_id: TaskId
+    decision: Verdict
+    reasons: tuple[NonEmptyStr, ...] = ()
+
+    @model_validator(mode="after")
+    def _reasons_required_unless_accepted(self) -> Self:
+        if self.decision is not Verdict.ACCEPT and not self.reasons:
+            raise ValueError(f"a '{self.decision}' verdict needs at least one reason")
+        return self
+
+
+class TraceEvent(_Model):
+    node: NonEmptyStr
+    event: NonEmptyStr
+    task_id: TaskId | None = None
+    detail: dict[str, JsonValue] = Field(default_factory=dict)
+    timestamp: datetime = Field(default_factory=utc_now)

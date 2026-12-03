@@ -1,0 +1,172 @@
+"""Planner agent: turns the run's objective into a validated :class:`Plan`.
+
+A response is accepted only if it validates against the Plan schema and its dependency graph
+passes :func:`validate_plan`. Every rejected attempt is recorded as a :class:`PlannerFailure`
+and the model is re-asked with the rejection reasons, up to ``max_attempts`` calls in total.
+If no attempt succeeds, the update carries ``plan=None`` and the full failure history; the
+planner never raises for bad model output or provider errors.
+"""
+
+import logging
+from typing import TypedDict
+
+from orchestrator.planning.dependencies import PlanValidationError, validate_plan
+from orchestrator.providers.base import InvalidModelOutputError, Message, Role, StructuredModel
+from orchestrator.schema import (
+    Plan,
+    PlannerFailure,
+    PlannerFailureKind,
+    TaskStatus,
+    TraceEvent,
+)
+from orchestrator.state import OrchestratorState
+
+NODE_NAME = "planner"
+
+PLANNER_SYSTEM_PROMPT = """\
+You are the planner in a multi-agent system. Break the user's objective into a small set of \
+concrete tasks that independent worker agents can carry out.
+
+Rules:
+- Give every task a short unique id (letters, digits, '.', '_' or '-'), a title and \
+self-contained instructions.
+- In depends_on, list the ids of tasks whose results this task needs. Dependencies must name \
+tasks in this plan and must not form a cycle.
+- Tasks with no dependency path between them run in parallel, so only add real dependencies.
+- In required_tools, list only the tools the task needs; in context_keys, only the shared \
+context or upstream results it needs.
+- Set objective to the user's objective.
+"""
+
+logger = logging.getLogger(__name__)
+
+
+class PlannerUpdate(TypedDict):
+    plan: Plan | None
+    task_status: dict[str, TaskStatus]
+    planner_failures: list[PlannerFailure]
+    trace: list[TraceEvent]
+
+
+async def plan_objective(
+    objective: str, *, model: StructuredModel, max_attempts: int
+) -> PlannerUpdate:
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
+
+    messages = [
+        Message(role=Role.SYSTEM, content=PLANNER_SYSTEM_PROMPT),
+        Message(role=Role.USER, content=f"Objective:\n{objective}"),
+    ]
+    failures: list[PlannerFailure] = []
+    trace = [
+        TraceEvent(
+            node=NODE_NAME,
+            event="planning_started",
+            detail={"model": model.name, "max_attempts": max_attempts},
+        )
+    ]
+
+    for attempt in range(1, max_attempts + 1):
+        rejected_output: str | None = None
+        try:
+            plan = await model.generate(messages, Plan)
+        except InvalidModelOutputError as error:
+            failure = PlannerFailure(
+                attempt=attempt,
+                kind=PlannerFailureKind.INVALID_OUTPUT,
+                error_type=type(error).__name__,
+                message=str(error),
+                details=error.errors,
+            )
+            rejected_output = error.raw_output
+        except Exception as error:
+            failure = PlannerFailure(
+                attempt=attempt,
+                kind=PlannerFailureKind.EXCEPTION,
+                error_type=type(error).__name__,
+                message=str(error),
+            )
+        else:
+            try:
+                validate_plan(plan)
+            except PlanValidationError as error:
+                failure = PlannerFailure(
+                    attempt=attempt,
+                    kind=PlannerFailureKind.INVALID_PLAN,
+                    error_type=type(error).__name__,
+                    message=str(error),
+                    details=tuple(issue.message for issue in error.issues),
+                )
+                rejected_output = plan.model_dump_json()
+            else:
+                task_ids = [task.id for task in plan.tasks]
+                logger.info("plan accepted on attempt %d with tasks %s", attempt, task_ids)
+                trace.append(
+                    TraceEvent(
+                        node=NODE_NAME,
+                        event="plan_accepted",
+                        detail={"attempt": attempt, "task_ids": list(task_ids)},
+                    )
+                )
+                return PlannerUpdate(
+                    plan=plan,
+                    task_status=dict.fromkeys(task_ids, TaskStatus.PENDING),
+                    planner_failures=failures,
+                    trace=trace,
+                )
+
+        failures.append(failure)
+        logger.warning(
+            "plan rejected on attempt %d/%d (%s, %s): %s",
+            attempt,
+            max_attempts,
+            failure.kind,
+            failure.error_type,
+            failure.message,
+        )
+        trace.append(
+            TraceEvent(
+                node=NODE_NAME,
+                event="plan_rejected",
+                detail={
+                    "attempt": attempt,
+                    "kind": failure.kind.value,
+                    "error_type": failure.error_type,
+                },
+            )
+        )
+        if rejected_output is not None:
+            messages = [*messages, *_rejection_feedback(rejected_output, failure)]
+
+    logger.error("planning failed after %d attempt(s)", max_attempts)
+    trace.append(
+        TraceEvent(node=NODE_NAME, event="planning_failed", detail={"attempts": max_attempts})
+    )
+    return PlannerUpdate(plan=None, task_status={}, planner_failures=failures, trace=trace)
+
+
+class PlannerNode:
+    """LangGraph node wrapping :func:`plan_objective` with an injected model."""
+
+    def __init__(self, model: StructuredModel, *, max_attempts: int) -> None:
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
+        self.model = model
+        self.max_attempts = max_attempts
+
+    async def __call__(self, state: OrchestratorState) -> PlannerUpdate:
+        return await plan_objective(
+            state["objective"], model=self.model, max_attempts=self.max_attempts
+        )
+
+
+def _rejection_feedback(rejected_output: str, failure: PlannerFailure) -> list[Message]:
+    problems = "\n".join(f"- {detail}" for detail in failure.details) or f"- {failure.message}"
+    return [
+        Message(role=Role.ASSISTANT, content=rejected_output),
+        Message(
+            role=Role.USER,
+            content=f"That plan was rejected:\n{problems}\nReturn a corrected plan.",
+        ),
+    ]
