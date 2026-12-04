@@ -123,6 +123,25 @@ def ready_tasks(plan: Plan, statuses: Mapping[str, TaskStatus]) -> list[str]:
     ]
 
 
+def ancestors(plan: Plan, task_id: str) -> list[str]:
+    """Ids of every direct or transitive dependency of ``task_id``, in plan order.
+
+    Once a task is ready, all of these have succeeded, so their results are safe to read.
+    """
+    validate_plan(plan)
+    by_id = {task.id: task for task in plan.tasks}
+    if task_id not in by_id:
+        raise ValueError(f"task '{task_id}' is not in the plan")
+    found: set[str] = set()
+    stack = list(by_id[task_id].depends_on)
+    while stack:
+        dep = stack.pop()
+        if dep not in found:
+            found.add(dep)
+            stack.extend(by_id[dep].depends_on)
+    return [task.id for task in plan.tasks if task.id in found]
+
+
 def blocked_tasks(plan: Plan, statuses: Mapping[str, TaskStatus]) -> dict[str, tuple[str, ...]]:
     """Map each non-terminal task that can never run to the abandoned tasks that block it.
 

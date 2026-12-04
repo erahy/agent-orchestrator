@@ -3,6 +3,7 @@ import pytest
 from orchestrator.planning.dependencies import (
     IssueCode,
     PlanValidationError,
+    ancestors,
     blocked_tasks,
     find_plan_issues,
     ready_tasks,
@@ -123,6 +124,17 @@ class TestReady:
     def test_unknown_status_keys_rejected(self) -> None:
         with pytest.raises(ValueError, match="not in the plan: zz"):
             ready_tasks(diamond(), {"zz": S.PENDING})
+
+
+class TestAncestors:
+    def test_direct_and_transitive_dependencies_in_plan_order(self) -> None:
+        assert ancestors(diamond(), "d") == ["a", "b", "c"]
+        assert ancestors(diamond(), "b") == ["a"]
+        assert ancestors(diamond(), "a") == []
+
+    def test_unknown_task_rejected(self) -> None:
+        with pytest.raises(ValueError, match="'zz' is not in the plan"):
+            ancestors(diamond(), "zz")
 
 
 class TestBlocked:

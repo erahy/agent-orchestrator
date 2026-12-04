@@ -81,6 +81,17 @@ class Plan(_Model):
     tasks: tuple[Task, ...] = Field(min_length=1)
 
 
+class WorkerOutput(_Model):
+    """What a worker's model must return for one task.
+
+    The orchestrator turns it into a :class:`WorkerResult` by adding the task id and attempt,
+    so the model cannot misattribute its output to another task or attempt.
+    """
+
+    summary: NonEmptyStr
+    data: dict[str, JsonValue] = Field(default_factory=dict)
+
+
 class WorkerResult(_Model):
     """Accepted structured output of one worker attempt.
 

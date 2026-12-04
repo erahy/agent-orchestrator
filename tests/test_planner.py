@@ -8,7 +8,8 @@ from orchestrator.config import OrchestratorSettings
 from orchestrator.graph import build_graph, run_config
 from orchestrator.planning.planner import PlannerNode, plan_objective
 from orchestrator.providers import Role, ScriptedModel, ScriptedResponse
-from orchestrator.schema import PlannerFailureKind, TaskStatus
+from orchestrator.schema import PlannerFailureKind, TaskStatus, TraceEvent
+from orchestrator.workers import worker_script_key
 
 OBJECTIVE = "Compare three vector databases and recommend one"
 
@@ -40,15 +41,32 @@ CYCLIC_PLAN: dict[str, Any] = {
 def run(
     responses: list[ScriptedResponse], settings: OrchestratorSettings
 ) -> tuple[dict[str, Any], ScriptedModel]:
+    """Run the full graph; workers get their own model so the planner script is not consumed."""
     model = ScriptedModel(responses)
-    graph = build_graph(model, settings)
+    workers = ScriptedModel.keyed(
+        {task["id"]: [{"summary": f"{task['id']} done"}] for task in VALID_PLAN["tasks"]},
+        key=worker_script_key,
+    )
+    graph = build_graph(model, settings, worker_model=workers)
     final = asyncio.run(graph.ainvoke({"objective": OBJECTIVE}, config=run_config(settings)))
     return final, model
 
 
-def test_graph_compiles_with_single_planner_node(settings: OrchestratorSettings) -> None:
+def planner_events(trace: list[TraceEvent]) -> list[str]:
+    return [event.event for event in trace if event.node == "planner"]
+
+
+def test_graph_compiles_with_planner_scheduler_and_worker(
+    settings: OrchestratorSettings,
+) -> None:
     graph = build_graph(ScriptedModel([]), settings)
-    assert set(graph.get_graph().nodes) == {"__start__", "planner", "__end__"}
+    assert set(graph.get_graph().nodes) == {
+        "__start__",
+        "planner",
+        "scheduler",
+        "worker",
+        "__end__",
+    }
 
 
 def test_run_config_sets_recursion_limit(settings: OrchestratorSettings) -> None:
@@ -61,11 +79,12 @@ def test_valid_plan_is_accepted(settings: OrchestratorSettings) -> None:
     plan = final["plan"]
     assert plan is not None
     assert [task.id for task in plan.tasks] == ["research", "benchmark", "recommend"]
-    assert final["task_status"] == dict.fromkeys(
-        ["research", "benchmark", "recommend"], TaskStatus.PENDING
-    )
     assert final["planner_failures"] == []
-    assert [e.event for e in final["trace"]] == ["planning_started", "plan_accepted"]
+    assert planner_events(final["trace"]) == ["planning_started", "plan_accepted"]
+    # The accepted plan's tasks were then run by the workers.
+    assert final["task_status"] == dict.fromkeys(
+        ["research", "benchmark", "recommend"], TaskStatus.SUCCEEDED
+    )
     assert model.calls[0].schema_name == "Plan"
     assert OBJECTIVE in model.calls[0].messages[-1].content
 
@@ -84,7 +103,7 @@ def test_invalid_json_is_recorded_then_reasked(settings: OrchestratorSettings) -
     assert retry_messages[-2].role is Role.ASSISTANT
     assert retry_messages[-2].content == "this is not json"
     assert retry_messages[-1].content.startswith("That plan was rejected")
-    assert [e.event for e in final["trace"]] == [
+    assert planner_events(final["trace"]) == [
         "planning_started",
         "plan_rejected",
         "plan_accepted",
