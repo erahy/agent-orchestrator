@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-04 (session 2)
+Last updated: 2026-12-07 (session 3)
 
 ## Objective
 
@@ -16,28 +16,33 @@ structured output on purpose.
 ```
 src/orchestrator/
   config.py        OrchestratorSettings (ORCH_* env vars, frozen, range-checked)
-  schema.py        Task, Plan, TaskStatus, WorkerResult, TaskFailure, PlannerFailure,
-                   JudgeVerdict, TraceEvent (Pydantic, frozen, extra fields rejected)
+  schema.py        Task, Plan, TaskStatus, WorkerOutput/WorkerResult, TaskFailure,
+                   PlannerFailure, JudgeOutput/JudgeVerdict, ReviewFailure, TraceEvent
+                   (Pydantic, frozen, extra fields rejected)
   state.py         OrchestratorState TypedDict with reducers for parallel writes
   graph.py         build_graph(): START -> planner -> scheduler -(Send per ready task)-> worker
-                   -> scheduler ... -> END; run_config() sets recursion_limit
+                   -> judge -> scheduler ... -> END; run_config() sets recursion_limit
   planning/
     dependencies.py  validate_plan, topological layers, ready set, blocked-by-abandoned
     planner.py       planner node: generate -> schema + dependency validation -> bounded re-ask
   workers/
     worker.py        worker node: one attempt of one task under asyncio.timeout; exceptions,
                      timeouts and invalid output become TaskFailure entries (never raised)
-    scheduler.py     scheduler node: abandons failed tasks, dispatches ready tasks, reports
-                     blocked tasks in a run_finished trace event
+    scheduler.py     scheduler node: retry policy (failed attempt or rejected result ->
+                     retrying / abandoned within ORCH_MAX_TASK_RETRIES), dispatches ready
+                     tasks (with revise feedback), reports blocked and unreviewed tasks
+  judge/
+    judge.py         judge node: reviews every new result concurrently under a timeout;
+                     verdicts and review failures as data (never changes task status)
   providers/
     base.py        StructuredModel protocol (async), InvalidModelOutputError
     scripted.py    ScriptedModel: deterministic replay for tests and demo mode (not an LLM);
                    call-order mode (planner) and keyed mode (one script per task id), Delayed
 ```
 
-State reducers (ADR 0001): `results` merged by task id, highest attempt wins, conflicting
-results for the same attempt raise; `task_status` dict overlay; failures and trace append-only;
-`objective`/`plan` last value wins.
+State reducers (ADR 0001, 0003): `results` and `verdicts` merged by task id, highest attempt
+wins, two different entries for the same attempt raise; `task_status` dict overlay; failures,
+review failures and trace append-only; `objective`/`plan` last value wins.
 
 ## Milestones
 
@@ -48,17 +53,18 @@ results for the same attempt raise; `task_status` dict overlay; failures and tra
 | 3 | Planner node | Done |
 | 4 | Task dependency management | Done |
 | 5 | Parallel worker execution | Done (Send fan-out, scoped context, per-attempt timeout) |
-| 6 | Structured outputs | Done for planner and workers (WorkerOutput validated; judge pending) |
-| 7 | Judge node | Not started (JudgeVerdict schema only) |
-| 8 | Conditional graph routing | Not started |
-| 9 | Retry and recovery mechanisms | Partial (planner re-ask; worker failures captured, not retried) |
-| 10 | Deterministic failure simulation | Partial (keyed scripts: exception, timeout via Delayed, invalid output; no demo entry point) |
-| 11 | Execution tracing | Partial (TraceEvent list in state; no export) |
+| 6 | Structured outputs | Done (planner Plan, worker WorkerOutput, judge JudgeOutput; ids stamped by the orchestrator) |
+| 7 | Judge node | Done (concurrent reviews, per-review timeout, review failures kept as data) |
+| 8 | Conditional graph routing | Done for accept / revise / retry / abandon (scheduler-owned); synthesizer routing pending |
+| 9 | Retry and recovery mechanisms | Partial (planner re-ask; bounded task retries for failures and rejections; no planner reassignment) |
+| 10 | Deterministic failure simulation | Partial (keyed scripts: exception, timeout via Delayed, invalid output, rejected result; no demo entry point) |
+| 11 | Execution tracing | Partial (TraceEvent list in state with retry causes; no export) |
 | 12 | Graph visualization | Not started (Mermaid render confirmed possible) |
-| 13 | Integration and end-to-end tests | Partial (graph runs: diamond layers, timeout blocking dependents, parallelism) |
-| 14 | Documentation and deployment | Partial (README, ADRs 0001-0002; no Docker) |
+| 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure) |
+| 14 | Documentation and deployment | Partial (README, ADRs 0001-0003; no Docker) |
 
-Delivery schedule position: Week 1 (Foundations, Dec 3–9). On track.
+Delivery schedule position: Week 1 (Foundations, Dec 3–9). Ahead of plan: judge and retries were
+scheduled for Week 4.
 
 ## Completed tasks
 
@@ -70,33 +76,40 @@ Delivery schedule position: Week 1 (Foundations, Dec 3–9). On track.
   (task id and attempt are set by the orchestrator, not the model), worker node with
   per-attempt `asyncio.timeout` and failure capture, scheduler node with Send fan-out,
   `ancestors()` helper, end-to-end graph tests, ADR 0002.
+- 2026-12-07: judge node (`JudgeOutput` from the model, `JudgeVerdict` stamped with task id and
+  attempt, concurrent reviews under `ORCH_JUDGE_TIMEOUT_SECONDS`, `ReviewFailure` keeps the
+  result as unreviewed), `verdicts` reducer, scheduler retry policy using
+  `ORCH_MAX_TASK_RETRIES` for both failed attempts and rejected results, revise feedback in the
+  next worker prompt, `unreviewed` in `run_finished`, `worker_script_key` renamed
+  `task_script_key`, ADR 0003.
 
 ## Remaining tasks
 
-- Judge node and conditional routing (accept / revise / retry / abandon).
-- Retry budget, reassignment through the planner, blocked-task reporting.
-- Synthesizer node.
+- Reassignment of abandoned tasks through the planner.
+- Synthesizer node (accepted outputs, unreviewed results, abandoned/blocked tasks).
 - Deterministic failure demo (fail, timeout, invalid output), trace export, graph visualization.
 - Real vendor provider(s) behind StructuredModel.
 - Structured logging, end-to-end tests, Docker.
 
 ## Known bugs and limitations
 
-- `ORCH_MAX_TASK_RETRIES` is validated but not used yet: a failed worker attempt is final
-  (the scheduler abandons it).
+- Abandonment is final: there is no planner reassignment yet.
+- A failed review fails open (result kept, flagged `unreviewed`); the judge is not re-asked.
 - Blocked tasks stay `pending` in `task_status`; they are reported only in the `run_finished`
   trace event.
-- Each dependency layer costs two graph steps, so `ORCH_MAX_GRAPH_STEPS=50` allows at most
-  ~24 layers.
+- Each dependency layer and each retry round costs three graph steps (scheduler, worker, judge),
+  so `ORCH_MAX_GRAPH_STEPS=50` allows ~16 rounds; hitting it raises `GraphRecursionError`.
 - Tools are passed to workers as names in the prompt only; no tool is executed.
-- `worker_script_key` relies on the first line of the worker prompt (`Task id: <id>`).
+- `task_script_key` relies on the first line of worker and judge prompts (`Task id: <id>`).
 - `model_provider` accepts only `"scripted"` until a real provider exists.
-- Judge verdicts are not stored in state yet.
 - Logging is plain stdlib logging, not structured.
 - langsmith (pulled in by langchain-core) emits a DeprecationWarning on Python 3.14; it is
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-07: `pytest` 143 passed; `ruff check`, `ruff format --check`, `mypy src` (strict, 16
+source files) clean. The README example was run and prints what it claims.
 
 2026-12-04: `pytest` 118 passed (run twice, no flakes; includes a barrier test proving three
 workers are in flight at once); `ruff check`, `ruff format --check`, `mypy src` (strict, 14
@@ -113,18 +126,23 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
   a conditional edge on the worker would run per worker and could miss or duplicate tasks.
   `asyncio.timeout` instead of `wait_for` so a provider-raised TimeoutError is classified as
   an exception, not a timeout.
+- ADR 0003: the judge is its own node after each worker step and only records verdicts; the
+  scheduler owns one retry policy for failures and rejections; `revise` carries feedback,
+  `retry` does not; a failed review keeps the result and flags it unreviewed.
 - langchain-core is declared as a direct dependency because `graph.py` imports `RunnableConfig`.
 
 ## Recommended next tasks
 
-1. Judge node and conditional routing (accept / revise / retry / abandon).
-2. Retry budget using `ORCH_MAX_TASK_RETRIES`, then reassignment through the planner.
-3. Synthesizer node and a deterministic failure demo entry point.
+1. Synthesizer node: combine accepted results, list unreviewed, abandoned and blocked tasks.
+2. Deterministic failure demo entry point (`python -m orchestrator.demo`) printing what failed,
+   why, how it was detected, the retry and the judge's verdict on the recovered result.
+3. Planner reassignment of abandoned tasks (bounded), then trace export and Mermaid graph.
 
 ## Exact next step
 
-Add `orchestrator/judge/`: a judge node that runs after each worker superstep on the newly
-succeeded results, asks the StructuredModel for a `JudgeVerdict` per result (accept / revise /
-retry), stores verdicts in state (new reducer), and have the scheduler turn `retry` verdicts and
-worker failures into `retrying` while attempts < `ORCH_MAX_TASK_RETRIES + 1`, else `abandoned`.
-Cover retry-then-success and retry-exhausted runs with keyed ScriptedModel scripts.
+Add `orchestrator/synthesis/`: a synthesizer node reached from the scheduler's END branch
+(route to `synthesizer` instead of END when the run is over) that asks the StructuredModel for a
+`FinalReport` (summary, per-task contributions, unresolved issues) from accepted results only,
+and always appends machine-built unresolved entries for unreviewed, abandoned and blocked tasks
+so the model cannot drop them. Cover with keyed ScriptedModel runs, then build the demo entry
+point on top of it.

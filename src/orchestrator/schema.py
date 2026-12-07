@@ -144,8 +144,13 @@ class Verdict(StrEnum):
     """Run the task again unchanged (e.g. the attempt looks transiently broken)."""
 
 
-class JudgeVerdict(_Model):
-    task_id: TaskId
+class JudgeOutput(_Model):
+    """What the judge's model must return for one worker result.
+
+    The orchestrator turns it into a :class:`JudgeVerdict` by adding the task id and attempt, so
+    the model cannot attach its verdict to another task or attempt.
+    """
+
     decision: Verdict
     reasons: tuple[NonEmptyStr, ...] = ()
 
@@ -154,6 +159,28 @@ class JudgeVerdict(_Model):
         if self.decision is not Verdict.ACCEPT and not self.reasons:
             raise ValueError(f"a '{self.decision}' verdict needs at least one reason")
         return self
+
+
+class JudgeVerdict(JudgeOutput):
+    """The judge's decision on one worker attempt; ``task_id`` and ``attempt`` are set by the
+    orchestrator."""
+
+    task_id: TaskId
+    attempt: int = Field(ge=1)
+
+
+class ReviewFailure(_Model):
+    """The judge could not review a result (provider error, timeout or invalid verdict).
+
+    The result is kept, but marked unreviewed: see docs/adr/0003-judge-and-retries.md.
+    """
+
+    task_id: TaskId
+    attempt: int = Field(ge=1, description="The worker attempt that was being reviewed.")
+    kind: FailureKind
+    error_type: NonEmptyStr
+    message: str
+    timestamp: datetime = Field(default_factory=utc_now)
 
 
 class TraceEvent(_Model):

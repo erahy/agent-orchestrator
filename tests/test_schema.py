@@ -2,6 +2,7 @@ import pytest
 from pydantic import ValidationError
 
 from orchestrator.schema import (
+    JudgeOutput,
     JudgeVerdict,
     Plan,
     Task,
@@ -62,12 +63,19 @@ def test_worker_result_attempt_starts_at_one() -> None:
 @pytest.mark.parametrize("decision", [Verdict.REVISE, Verdict.RETRY])
 def test_non_accept_verdict_needs_reasons(decision: Verdict) -> None:
     with pytest.raises(ValidationError, match="needs at least one reason"):
-        JudgeVerdict(task_id="a", decision=decision)
-    assert JudgeVerdict(task_id="a", decision=decision, reasons=("too short",)).reasons
+        JudgeOutput(decision=decision)
+    with pytest.raises(ValidationError, match="needs at least one reason"):
+        JudgeVerdict(task_id="a", attempt=1, decision=decision)
+    assert JudgeVerdict(task_id="a", attempt=1, decision=decision, reasons=("too short",)).reasons
 
 
 def test_accept_verdict_without_reasons() -> None:
-    assert JudgeVerdict(task_id="a", decision=Verdict.ACCEPT).reasons == ()
+    assert JudgeVerdict(task_id="a", attempt=1, decision=Verdict.ACCEPT).reasons == ()
+
+
+def test_judge_output_cannot_name_a_task_or_attempt() -> None:
+    with pytest.raises(ValidationError, match="Extra inputs"):
+        JudgeOutput.model_validate({"decision": "accept", "task_id": "other"})
 
 
 def test_terminal_statuses() -> None:

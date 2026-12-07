@@ -22,7 +22,8 @@ from orchestrator.providers import (
     StructuredModel,
 )
 from orchestrator.schema import FailureKind, TaskStatus, TraceEvent
-from orchestrator.workers import worker_script_key
+from orchestrator.workers import task_script_key
+from tests.factories import AcceptingJudge
 
 S = TaskStatus
 
@@ -51,14 +52,23 @@ def run(
     worker_model: StructuredModel,
     *,
     timeout: float = 1.0,
+    retries: int = 0,
+    judge_model: StructuredModel | None = None,
 ) -> dict[str, Any]:
-    settings = OrchestratorSettings(_env_file=None, worker_timeout_seconds=timeout)
-    graph = build_graph(ScriptedModel([dict(plan)]), settings, worker_model=worker_model)
+    settings = OrchestratorSettings(
+        _env_file=None, worker_timeout_seconds=timeout, max_task_retries=retries
+    )
+    graph = build_graph(
+        ScriptedModel([dict(plan)]),
+        settings,
+        worker_model=worker_model,
+        judge_model=AcceptingJudge() if judge_model is None else judge_model,
+    )
     return asyncio.run(graph.ainvoke({"objective": plan["objective"]}, config=run_config(settings)))
 
 
 def keyed(scripts: Mapping[str, Sequence[ScriptedResponse]]) -> ScriptedModel:
-    return ScriptedModel.keyed(scripts, key=worker_script_key, name="workers")
+    return ScriptedModel.keyed(scripts, key=task_script_key, name="workers")
 
 
 def dispatch_layers(trace: list[TraceEvent]) -> list[list[str]]:
@@ -92,6 +102,7 @@ def test_diamond_runs_in_dependency_layers() -> None:
     assert final["task_failures"] == []
     assert run_finished(final["trace"]).detail == {
         "succeeded": ["a", "b", "c", "d"],
+        "unreviewed": [],
         "abandoned": [],
         "blocked": {},
     }
@@ -201,7 +212,7 @@ class BarrierModel:
             await self._all_arrived.wait()
         finally:
             self.in_flight -= 1
-        return schema.model_validate({"summary": worker_script_key(messages, schema.__name__)})
+        return schema.model_validate({"summary": task_script_key(messages, schema.__name__)})
 
 
 def test_independent_tasks_run_concurrently() -> None:
@@ -224,3 +235,92 @@ def test_parallel_slow_tasks_finish_in_about_one_timeout() -> None:
 
     assert final["task_status"] == dict.fromkeys(("p", "q"), S.SUCCEEDED)
     assert elapsed < 0.75
+
+
+def judge(scripts: Mapping[str, Sequence[ScriptedResponse]]) -> ScriptedModel:
+    return ScriptedModel.keyed(scripts, key=task_script_key, name="judge")
+
+
+ACCEPT = {"decision": "accept"}
+CHAIN = {"objective": "chain", "tasks": [task("a"), task("b", "a")]}
+
+
+def events(trace: list[TraceEvent], task_id: str) -> list[str]:
+    return [e.event for e in trace if e.task_id == task_id]
+
+
+def test_failed_attempt_is_retried_and_the_run_recovers() -> None:
+    workers = keyed({"a": [RuntimeError("flaky tool"), ok("a")], "b": [ok("b")]})
+    judges = judge({"a": [ACCEPT], "b": [ACCEPT]})
+    final = run(CHAIN, workers, retries=1, judge_model=judges)
+
+    assert final["task_status"] == {"a": S.SUCCEEDED, "b": S.SUCCEEDED}
+    assert final["results"]["a"].attempt == 2
+    [failure] = final["task_failures"]
+    assert (failure.task_id, failure.attempt, failure.kind) == ("a", 1, FailureKind.EXCEPTION)
+    assert events(final["trace"], "a") == [
+        "task_dispatched",
+        "attempt_started",
+        "attempt_failed",
+        "task_retry_scheduled",
+        "task_dispatched",
+        "attempt_started",
+        "attempt_succeeded",
+        "result_accepted",
+    ]
+    assert final["verdicts"]["a"].attempt == 2
+    assert workers.remaining == 0
+    assert judges.remaining == 0
+
+
+def test_revise_verdict_reruns_the_task_with_feedback_before_dependents_start() -> None:
+    workers = keyed({"a": [ok("a"), {"summary": "a with sources"}], "b": [ok("b")]})
+    judges = judge(
+        {
+            "a": [{"decision": "revise", "reasons": ["cite your sources"]}, ACCEPT],
+            "b": [ACCEPT],
+        }
+    )
+    final = run(CHAIN, workers, retries=2, judge_model=judges)
+
+    assert final["task_status"] == {"a": S.SUCCEEDED, "b": S.SUCCEEDED}
+    assert final["results"]["a"].summary == "a with sources"
+    first, second = workers.calls_for("a")
+    assert "Reviewer feedback" not in first.messages[-1].content
+    assert second.messages[-1].content.endswith(
+        "Reviewer feedback on the previous attempt:\n- cite your sources"
+    )
+    [b_call] = workers.calls_for("b")
+    assert "a with sources" in b_call.messages[-1].content, "b must see only the revised result"
+    assert final["task_failures"] == []
+
+
+def test_exhausted_retry_budget_abandons_the_task_and_blocks_dependents() -> None:
+    workers = keyed({"a": [Delayed(5.0, ok("a")), {"summary": ""}, ok("a")], "b": [ok("b")]})
+    judges = judge({"a": [{"decision": "retry", "reasons": ["output is truncated"]}]})
+    final = run(CHAIN, workers, timeout=0.1, retries=2, judge_model=judges)
+
+    assert final["task_status"] == {"a": S.ABANDONED, "b": S.PENDING}
+    assert [(f.attempt, f.kind) for f in final["task_failures"]] == [
+        (1, FailureKind.TIMEOUT),
+        (2, FailureKind.INVALID_OUTPUT),
+    ]
+    [abandoned] = [e for e in final["trace"] if e.event == "task_abandoned"]
+    assert abandoned.detail["reason"] == "retry budget exhausted after 3 attempt(s)"
+    assert abandoned.detail["cause"] == "verdict"
+    assert run_finished(final["trace"]).detail["blocked"] == {"b": ["a"]}
+    assert workers.calls_for("b") == []
+    assert len(workers.calls_for("a")) == 3
+
+
+def test_failed_review_keeps_the_result_and_reports_it_unreviewed() -> None:
+    workers = keyed({"a": [ok("a")], "b": [ok("b")]})
+    judges = judge({"a": [RuntimeError("judge down")], "b": [ACCEPT]})
+    final = run(CHAIN, workers, retries=2, judge_model=judges)
+
+    assert final["task_status"] == {"a": S.SUCCEEDED, "b": S.SUCCEEDED}
+    [review_failure] = final["review_failures"]
+    assert (review_failure.task_id, review_failure.kind) == ("a", FailureKind.EXCEPTION)
+    assert "a" not in final["verdicts"]
+    assert len(workers.calls_for("a")) == 1, "a judge failure must not cost a worker retry"
+    assert run_finished(final["trace"]).detail["unreviewed"] == ["a"]

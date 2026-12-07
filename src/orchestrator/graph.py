@@ -1,14 +1,15 @@
 """Graph assembly.
 
 ```
-START -> planner -> scheduler --(Send, one per ready task)--> worker --+
-                        ^                                              |
-                        +----------------------------------------------+
+START -> planner -> scheduler --(Send, one per ready task)--> worker --> judge --+
+                        ^                                                       |
+                        +-------------------------------------------------------+
                     scheduler --(nothing ready)--> END
 ```
 
-The judge, recovery and synthesizer are not implemented; END stands where the synthesizer will
-go. Only this module and :mod:`orchestrator.state` import LangGraph.
+The judge reviews each new result; the scheduler applies the retry budget to failed attempts and
+rejected results. Planner reassignment and the synthesizer are not implemented; END stands where
+the synthesizer will go. Only this module and :mod:`orchestrator.state` import LangGraph.
 """
 
 from langchain_core.runnables import RunnableConfig
@@ -17,12 +18,14 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 
 from orchestrator.config import OrchestratorSettings
+from orchestrator.judge.judge import NODE_NAME as JUDGE_NODE
+from orchestrator.judge.judge import JudgeNode
 from orchestrator.planning.planner import NODE_NAME as PLANNER_NODE
 from orchestrator.planning.planner import PlannerNode
 from orchestrator.providers.base import StructuredModel
 from orchestrator.state import OrchestratorState
 from orchestrator.workers.scheduler import NODE_NAME as SCHEDULER_NODE
-from orchestrator.workers.scheduler import dispatch_payloads, schedule
+from orchestrator.workers.scheduler import SchedulerNode, dispatch_payloads
 from orchestrator.workers.worker import NODE_NAME as WORKER_NODE
 from orchestrator.workers.worker import WorkerInput, WorkerNode
 
@@ -36,19 +39,21 @@ def build_graph(
     settings: OrchestratorSettings,
     *,
     worker_model: StructuredModel | None = None,
+    judge_model: StructuredModel | None = None,
 ) -> OrchestratorGraph:
     """Compile the orchestration graph.
 
-    ``worker_model`` defaults to ``planner_model``. With a :class:`ScriptedModel`, pass a
-    separate keyed worker model (``ScriptedModel.keyed(..., key=worker_script_key)``) so
-    parallel workers replay deterministically.
+    ``worker_model`` and ``judge_model`` default to ``planner_model``. With a
+    :class:`ScriptedModel`, pass separate keyed worker and judge models
+    (``ScriptedModel.keyed(..., key=task_script_key)``) so concurrent calls replay
+    deterministically.
     """
     builder = StateGraph(OrchestratorState)
     builder.add_node(
         PLANNER_NODE,
         PlannerNode(planner_model, max_attempts=settings.planner_max_attempts),
     )
-    builder.add_node(SCHEDULER_NODE, schedule)
+    builder.add_node(SCHEDULER_NODE, SchedulerNode(max_task_retries=settings.max_task_retries))
     builder.add_node(
         WORKER_NODE,
         WorkerNode(
@@ -57,10 +62,18 @@ def build_graph(
         ),
         input_schema=WorkerInput,
     )
+    builder.add_node(
+        JUDGE_NODE,
+        JudgeNode(
+            planner_model if judge_model is None else judge_model,
+            timeout_seconds=settings.judge_timeout_seconds,
+        ),
+    )
     builder.add_edge(START, PLANNER_NODE)
     builder.add_edge(PLANNER_NODE, SCHEDULER_NODE)
     builder.add_conditional_edges(SCHEDULER_NODE, route_ready_tasks, [WORKER_NODE, END])
-    builder.add_edge(WORKER_NODE, SCHEDULER_NODE)
+    builder.add_edge(WORKER_NODE, JUDGE_NODE)
+    builder.add_edge(JUDGE_NODE, SCHEDULER_NODE)
     return builder.compile()
 
 

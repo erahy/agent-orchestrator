@@ -36,6 +36,12 @@ class OrchestratorSettings(BaseSettings):
         le=3600,
         description="Wall-clock budget for one worker attempt.",
     )
+    judge_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=3600,
+        description="Wall-clock budget for the judge's review of one worker result.",
+    )
     planner_max_attempts: int = Field(
         default=2,
         ge=1,

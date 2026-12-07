@@ -9,7 +9,8 @@ from orchestrator.graph import build_graph, run_config
 from orchestrator.planning.planner import PlannerNode, plan_objective
 from orchestrator.providers import Role, ScriptedModel, ScriptedResponse
 from orchestrator.schema import PlannerFailureKind, TaskStatus, TraceEvent
-from orchestrator.workers import worker_script_key
+from orchestrator.workers import task_script_key
+from tests.factories import AcceptingJudge
 
 OBJECTIVE = "Compare three vector databases and recommend one"
 
@@ -45,9 +46,9 @@ def run(
     model = ScriptedModel(responses)
     workers = ScriptedModel.keyed(
         {task["id"]: [{"summary": f"{task['id']} done"}] for task in VALID_PLAN["tasks"]},
-        key=worker_script_key,
+        key=task_script_key,
     )
-    graph = build_graph(model, settings, worker_model=workers)
+    graph = build_graph(model, settings, worker_model=workers, judge_model=AcceptingJudge())
     final = asyncio.run(graph.ainvoke({"objective": OBJECTIVE}, config=run_config(settings)))
     return final, model
 
@@ -56,7 +57,7 @@ def planner_events(trace: list[TraceEvent]) -> list[str]:
     return [event.event for event in trace if event.node == "planner"]
 
 
-def test_graph_compiles_with_planner_scheduler_and_worker(
+def test_graph_compiles_with_planner_scheduler_worker_and_judge(
     settings: OrchestratorSettings,
 ) -> None:
     graph = build_graph(ScriptedModel([]), settings)
@@ -65,6 +66,7 @@ def test_graph_compiles_with_planner_scheduler_and_worker(
         "planner",
         "scheduler",
         "worker",
+        "judge",
         "__end__",
     }
 

@@ -5,16 +5,16 @@ breaks an objective into dependent tasks, workers run them in parallel, a judge 
 result, failed work is retried within fixed bounds, and a synthesizer reports accepted outputs
 alongside unresolved issues.
 
-**Status: early.** The planner and parallel workers run end to end. There is no judge, no
-retry and no synthesizer yet: a failed attempt is final, and the run ends with a trace event
-listing what succeeded, what was abandoned and what was blocked. Everything marked *planned*
-below is not implemented.
+**Status: early.** The planner, parallel workers, judge and bounded retries run end to end.
+There is no synthesizer and no planner reassignment yet: the run ends with a trace event listing
+what succeeded (and which of those the judge could not review), what was abandoned and what was
+blocked. Everything marked *planned* below is not implemented.
 
 ## What exists today
 
 - **Domain schema** (`orchestrator.schema`): `Task`, `Plan`, `TaskStatus`, `WorkerOutput`,
-  `WorkerResult`, `TaskFailure`, `PlannerFailure`, `JudgeVerdict`, `TraceEvent`. Pydantic v2, frozen, unknown
-  fields rejected.
+  `WorkerResult`, `TaskFailure`, `PlannerFailure`, `JudgeOutput`, `JudgeVerdict`,
+  `ReviewFailure`, `TraceEvent`. Pydantic v2, frozen, unknown fields rejected.
 - **Graph state** (`orchestrator.state`): a `TypedDict` with reducers so parallel nodes can
   write results, statuses, failures and trace events in the same step without overwriting each
   other. See [ADR 0001](docs/adr/0001-architecture-and-state-design.md).
@@ -32,26 +32,36 @@ below is not implemented.
   the schema and the dependency graph, records each rejected attempt as a `PlannerFailure`,
   and re-asks up to a configured limit. It never raises for bad output.
 - **Workers** (`orchestrator.workers`): the scheduler node runs after the planner and after
-  each worker superstep. It marks every ready task `running` and the graph fans them out with
+  each judge pass. It marks every ready task `running` and the graph fans them out with
   `Send`, one worker per task. A worker gets only its task (including the tool names it may
-  use), its attempt number, and the results of its direct dependencies plus any ancestor named
-  in its `context_keys`. Each attempt runs under `ORCH_WORKER_TIMEOUT_SECONDS`; a provider
-  exception, a timeout or output that fails validation becomes a `TaskFailure` (kind, error
-  type, message, attempt) and the task is marked `failed`, never crashing the run. Tool names
-  are passed to the model in the prompt; no tool is executed yet.
+  use), its attempt number, the results of its direct dependencies plus any ancestor named in
+  its `context_keys`, and, on a revision, the judge's reasons. Each attempt runs under
+  `ORCH_WORKER_TIMEOUT_SECONDS`; a provider exception, a timeout or output that fails
+  validation becomes a `TaskFailure` (kind, error type, message, attempt) and the task is
+  marked `failed`, never crashing the run. Tool names are passed to the model in the prompt; no
+  tool is executed yet.
+- **Judge** (`orchestrator.judge`): runs once after every worker superstep and reviews each new
+  result concurrently, each review under `ORCH_JUDGE_TIMEOUT_SECONDS`. The model returns a
+  `JudgeOutput` (`accept`, `revise` with reasons, or `retry` with reasons); the orchestrator
+  stamps the task id and attempt onto it as a `JudgeVerdict`. If the review itself fails, the
+  result is kept, recorded as a `ReviewFailure` and reported as unreviewed; it does not cost
+  the worker a retry.
+- **Retry policy** (in the scheduler): a failed attempt and a rejected result are handled the
+  same way. The task becomes `retrying` while it has used fewer than
+  `ORCH_MAX_TASK_RETRIES + 1` attempts, otherwise `abandoned`; dependents never start on a
+  rejected result. Every decision is a trace event with its cause (`task_retry_scheduled`,
+  `task_abandoned`). See [ADR 0003](docs/adr/0003-judge-and-retries.md).
 - **Graph** (`orchestrator.graph`):
-  `START -> planner -> scheduler -(Send)-> worker -> scheduler ... -> END`, run with a recursion
-  limit taken from settings. Without retries, failed tasks are marked `abandoned`, their
-  dependents are never dispatched, and a final `run_finished` trace event reports them as
-  blocked. See [ADR 0002](docs/adr/0002-worker-execution.md).
+  `START -> planner -> scheduler -(Send)-> worker -> judge -> scheduler ... -> END`, run with a
+  recursion limit taken from settings. Dependents of an abandoned task are never dispatched, and
+  a final `run_finished` trace event reports them as blocked.
+  See [ADR 0002](docs/adr/0002-worker-execution.md).
 - **Settings** (`orchestrator.config`): `ORCH_*` environment variables, validated. See
   [`.env.example`](.env.example).
 
 ## Planned
 
-- Judge agent: accept / revise / retry per result
-- Recovery: bounded retries (`ORCH_MAX_TASK_RETRIES`), reassignment through the planner,
-  abandonment and blocked-task reporting
+- Recovery: reassignment of abandoned tasks through the planner
 - Final synthesizer: accepted outputs plus unresolved issues
 - Deterministic demo mode with a worker that fails, times out or returns invalid output (the
   pieces exist in tests; there is no demo entry point yet)
@@ -81,8 +91,8 @@ On macOS/Linux use `.venv/bin/python` instead of `.venv\Scripts\python`.
 
 ## Running a plan
 
-Both models below are `ScriptedModel`s (deterministic replay, not an LLM). The worker model is
-keyed by task id so parallel workers replay deterministically.
+All three models below are `ScriptedModel`s (deterministic replay, not an LLM). Worker and judge
+models are keyed by task id so concurrent calls replay deterministically.
 
 ```python
 import asyncio
@@ -90,7 +100,7 @@ import asyncio
 from orchestrator.config import OrchestratorSettings
 from orchestrator.graph import build_graph, run_config
 from orchestrator.providers import Delayed, ScriptedModel
-from orchestrator.workers import worker_script_key
+from orchestrator.workers import task_script_key
 
 plan = {
     "objective": "Write a report",
@@ -107,21 +117,35 @@ plan = {
 }
 workers = ScriptedModel.keyed(
     {
-        "research": [{"summary": "Found 3 sources", "data": {"sources": 3}}],
-        "outline": [Delayed(60, {"summary": "too slow"})],  # exceeds the timeout
+        "research": [
+            {"summary": "Found 1 source"},
+            {"summary": "Found 3 sources", "data": {"sources": 3}},
+        ],
+        "outline": [Delayed(60, {"summary": "too slow"})] * 2,  # exceeds the timeout twice
         "write": [{"summary": "Draft written"}],
     },
-    key=worker_script_key,
+    key=task_script_key,
 )
-settings = OrchestratorSettings(worker_timeout_seconds=1)
-graph = build_graph(ScriptedModel([plan]), settings, worker_model=workers)
+judge = ScriptedModel.keyed(
+    {
+        "research": [
+            {"decision": "revise", "reasons": ["one source is not enough"]},
+            {"decision": "accept"},
+        ],
+    },
+    key=task_script_key,
+)
+settings = OrchestratorSettings(worker_timeout_seconds=1, max_task_retries=1)
+graph = build_graph(ScriptedModel([plan]), settings, worker_model=workers, judge_model=judge)
 final = asyncio.run(graph.ainvoke({"objective": "Write a report"}, config=run_config(settings)))
 print(final["task_status"])  # research succeeded, outline abandoned, write pending
-print(final["task_failures"])  # outline attempt 1: timeout
-print(final["trace"][-1])  # run_finished: blocked {"write": ["outline"]}
+print(final["results"]["research"].attempt)  # 2: revised once with the judge's feedback
+print([(f.task_id, f.attempt, f.kind) for f in final["task_failures"]])  # outline 1 and 2: timeout
+print(final["trace"][-1].detail)  # run_finished: blocked {"write": ["outline"]}
 ```
 
-`worker_model` defaults to the planner's model, which is what a single real provider would use.
+`worker_model` and `judge_model` default to the planner's model, which is what a single real
+provider would use.
 
 ## Layout
 
@@ -133,8 +157,9 @@ src/orchestrator/
   graph.py                  graph assembly and run config
   planning/dependencies.py  plan validation, layers, ready/blocked sets
   planning/planner.py       planner node
-  workers/scheduler.py      scheduler node: abandon failed, dispatch ready, report blocked
+  workers/scheduler.py      scheduler node: retry policy, dispatch ready, report blocked
   workers/worker.py         worker node: one attempt under a timeout, failures as data
+  judge/judge.py            judge node: concurrent reviews, verdicts and review failures
   providers/base.py         StructuredModel protocol, Message, InvalidModelOutputError
   providers/scripted.py     ScriptedModel (deterministic replay, single or keyed scripts)
 docs/adr/                   architecture decision records

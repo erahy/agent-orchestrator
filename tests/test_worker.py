@@ -12,8 +12,8 @@ from orchestrator.workers import (
     WorkerNode,
     WorkerUpdate,
     run_worker_attempt,
+    task_script_key,
     worker_messages,
-    worker_script_key,
 )
 
 TIMEOUT = 0.1
@@ -33,7 +33,7 @@ UPSTREAM = {
 
 
 def payload(attempt: int = 1) -> WorkerInput:
-    return WorkerInput(task=TASK, attempt=attempt, upstream=UPSTREAM)
+    return WorkerInput(task=TASK, attempt=attempt, upstream=UPSTREAM, feedback=())
 
 
 def attempt(
@@ -74,9 +74,21 @@ def test_prompt_carries_task_tools_and_only_the_given_upstream_results() -> None
 
 def test_prompt_without_tools_or_upstream() -> None:
     bare = Task(id="solo", title="Solo", instructions="Do it.")
-    _, user = worker_messages(WorkerInput(task=bare, attempt=1, upstream={}))
+    _, user = worker_messages(WorkerInput(task=bare, attempt=1, upstream={}, feedback=()))
     assert "Allowed tools: none" in user.content
     assert user.content.endswith("Upstream results:\nnone")
+    assert "Reviewer feedback" not in user.content
+
+
+def test_revision_prompt_lists_the_judges_feedback() -> None:
+    revision = WorkerInput(
+        task=TASK, attempt=2, upstream=UPSTREAM, feedback=("cite sources", "too long")
+    )
+    _, user = worker_messages(revision)
+    assert user.content.endswith(
+        "Reviewer feedback on the previous attempt:\n- cite sources\n- too long"
+    )
+    assert task_script_key(worker_messages(revision), "WorkerOutput") == "summarize"
 
 
 def test_model_output_cannot_claim_task_id_or_attempt() -> None:
@@ -136,12 +148,12 @@ def test_invalid_output_becomes_failure(response: ScriptedResponse) -> None:
 
 
 def test_script_key_reads_task_id_from_worker_prompt() -> None:
-    assert worker_script_key(worker_messages(payload()), "WorkerOutput") == "summarize"
+    assert task_script_key(worker_messages(payload()), "WorkerOutput") == "summarize"
 
 
 def test_script_key_rejects_non_worker_requests() -> None:
-    with pytest.raises(ValueError, match="not a worker request"):
-        worker_script_key([Message(role=Role.USER, content="Objective: x")], "Plan")
+    with pytest.raises(ValueError, match="not a task request"):
+        task_script_key([Message(role=Role.USER, content="Objective: x")], "Plan")
 
 
 @pytest.mark.parametrize("timeout", [0, -1])

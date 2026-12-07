@@ -10,9 +10,11 @@ from langgraph.types import Send
 from orchestrator.graph import OrchestratorGraph
 from orchestrator.schema import (
     FailureKind,
+    JudgeVerdict,
     TaskFailure,
     TaskStatus,
     TraceEvent,
+    Verdict,
     WorkerResult,
 )
 from orchestrator.state import (
@@ -20,6 +22,7 @@ from orchestrator.state import (
     OrchestratorState,
     merge_results,
     merge_statuses,
+    merge_verdicts,
 )
 
 
@@ -140,3 +143,16 @@ def test_duplicate_dispatch_of_same_attempt_is_detected() -> None:
     builder.add_edge("worker", END)
     with pytest.raises(ConflictingResultError):
         asyncio.run(builder.compile().ainvoke({"objective": "conflict"}))
+
+
+def test_merge_verdicts_keeps_the_latest_attempt_and_rejects_conflicts() -> None:
+    accept_1 = JudgeVerdict(task_id="a", attempt=1, decision=Verdict.ACCEPT)
+    revise_2 = JudgeVerdict(task_id="a", attempt=2, decision=Verdict.REVISE, reasons=("x",))
+    assert merge_verdicts({"a": revise_2}, {"a": accept_1}) == {"a": revise_2}
+    assert merge_verdicts({"a": accept_1}, {"a": revise_2}) == {"a": revise_2}
+    assert merge_verdicts({"a": accept_1}, {"a": accept_1}) == {"a": accept_1}
+    retry_1 = JudgeVerdict(task_id="a", attempt=1, decision=Verdict.RETRY, reasons=("y",))
+    with pytest.raises(ConflictingResultError, match="two different verdicts"):
+        merge_verdicts({"a": accept_1}, {"a": retry_1})
+    with pytest.raises(ValueError, match="written under key 'b'"):
+        merge_verdicts({}, {"b": accept_1})

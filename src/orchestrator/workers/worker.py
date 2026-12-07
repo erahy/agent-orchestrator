@@ -32,7 +32,7 @@ from orchestrator.schema import (
 NODE_NAME = "worker"
 
 TASK_ID_PREFIX = "Task id: "
-"""First line of every worker request; :func:`worker_script_key` reads the task id from it."""
+"""First line of every worker and judge request; :func:`task_script_key` reads the task id."""
 
 WORKER_SYSTEM_PROMPT = """\
 You are a worker in a multi-agent system. Carry out exactly one task.
@@ -42,6 +42,7 @@ Rules:
 - Use only the tools listed as allowed for this task.
 - Put a short plain-language summary of what you produced in summary, and any structured \
 output in data.
+- If reviewer feedback on a previous attempt is given, address every point of it.
 """
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,8 @@ class WorkerInput(TypedDict):
     attempt: int
     upstream: dict[str, WorkerResult]
     """Results of the upstream tasks this task may read, keyed by task id."""
+    feedback: tuple[str, ...]
+    """The judge's reasons when it asked for a revision of the previous attempt; else empty."""
 
 
 class WorkerUpdate(TypedDict):
@@ -78,19 +81,23 @@ def worker_messages(payload: WorkerInput) -> list[Message]:
         f"Allowed tools: {tools}\n\n"
         f"Upstream results:\n{upstream_text}"
     )
+    if payload["feedback"]:
+        points = "\n".join(f"- {reason}" for reason in payload["feedback"])
+        content += f"\n\nReviewer feedback on the previous attempt:\n{points}"
     return [
         Message(role=Role.SYSTEM, content=WORKER_SYSTEM_PROMPT),
         Message(role=Role.USER, content=content),
     ]
 
 
-def worker_script_key(messages: Sequence[Message], schema_name: str) -> str:
+def task_script_key(messages: Sequence[Message], schema_name: str) -> str:
     """Script key for a keyed :class:`~orchestrator.providers.ScriptedModel`: the task id.
 
-    Usable as ``ScriptedModel.keyed(scripts_by_task_id, key=worker_script_key)``.
+    Usable as ``ScriptedModel.keyed(scripts_by_task_id, key=task_script_key)`` for workers and
+    for the judge, whose requests start with the same ``Task id:`` line.
 
     Raises:
-        ValueError: the request is not a worker request.
+        ValueError: the request is not about a single task.
     """
     for message in messages:
         if message.role is Role.USER:
@@ -98,7 +105,7 @@ def worker_script_key(messages: Sequence[Message], schema_name: str) -> str:
             if first_line.startswith(TASK_ID_PREFIX):
                 return first_line.removeprefix(TASK_ID_PREFIX)
             break
-    raise ValueError(f"not a worker request (schema {schema_name}): no '{TASK_ID_PREFIX}' line")
+    raise ValueError(f"not a task request (schema {schema_name}): no '{TASK_ID_PREFIX}' line")
 
 
 async def run_worker_attempt(
@@ -118,6 +125,7 @@ async def run_worker_attempt(
             "timeout_seconds": timeout_seconds,
             "tools": list(task.required_tools),
             "upstream": list(payload["upstream"]),
+            "feedback": list(payload["feedback"]),
         },
     )
     clock = time.perf_counter()
