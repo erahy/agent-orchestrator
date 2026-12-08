@@ -10,7 +10,7 @@ from orchestrator.planning.planner import PlannerNode, plan_objective
 from orchestrator.providers import Role, ScriptedModel, ScriptedResponse
 from orchestrator.schema import PlannerFailureKind, TaskStatus, TraceEvent
 from orchestrator.workers import task_script_key
-from tests.factories import AcceptingJudge
+from tests.factories import AcceptingJudge, ListingSynthesizer
 
 OBJECTIVE = "Compare three vector databases and recommend one"
 
@@ -48,7 +48,13 @@ def run(
         {task["id"]: [{"summary": f"{task['id']} done"}] for task in VALID_PLAN["tasks"]},
         key=task_script_key,
     )
-    graph = build_graph(model, settings, worker_model=workers, judge_model=AcceptingJudge())
+    graph = build_graph(
+        model,
+        settings,
+        worker_model=workers,
+        judge_model=AcceptingJudge(),
+        synthesizer_model=ListingSynthesizer(),
+    )
     final = asyncio.run(graph.ainvoke({"objective": OBJECTIVE}, config=run_config(settings)))
     return final, model
 
@@ -57,7 +63,7 @@ def planner_events(trace: list[TraceEvent]) -> list[str]:
     return [event.event for event in trace if event.node == "planner"]
 
 
-def test_graph_compiles_with_planner_scheduler_worker_and_judge(
+def test_graph_compiles_with_all_nodes(
     settings: OrchestratorSettings,
 ) -> None:
     graph = build_graph(ScriptedModel([]), settings)
@@ -67,6 +73,7 @@ def test_graph_compiles_with_planner_scheduler_worker_and_judge(
         "scheduler",
         "worker",
         "judge",
+        "synthesizer",
         "__end__",
     }
 
@@ -120,7 +127,8 @@ def test_invalid_json_on_every_attempt_yields_no_plan(settings: OrchestratorSett
     assert [f.attempt for f in final["planner_failures"]] == [1, 2]
     assert all(f.kind is PlannerFailureKind.INVALID_OUTPUT for f in final["planner_failures"])
     assert any("tasks" in d for d in final["planner_failures"][1].details)
-    assert final["trace"][-1].event == "planning_failed"
+    assert [e.event for e in final["trace"][-2:]] == ["planning_failed", "run_synthesized"]
+    assert final["final_report"].outcome == "failed"
     assert model.remaining == 0
 
 

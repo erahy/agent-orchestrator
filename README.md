@@ -5,16 +5,17 @@ breaks an objective into dependent tasks, workers run them in parallel, a judge 
 result, failed work is retried within fixed bounds, and a synthesizer reports accepted outputs
 alongside unresolved issues.
 
-**Status: early.** The planner, parallel workers, judge and bounded retries run end to end.
-There is no synthesizer and no planner reassignment yet: the run ends with a trace event listing
-what succeeded (and which of those the judge could not review), what was abandoned and what was
-blocked. Everything marked *planned* below is not implemented.
+**Status: early.** The planner, parallel workers, judge, bounded retries and the final
+synthesizer run end to end with deterministic scripted models. There is no planner reassignment,
+no demo entry point and no real LLM provider yet. Everything marked *planned* below is not
+implemented.
 
 ## What exists today
 
 - **Domain schema** (`orchestrator.schema`): `Task`, `Plan`, `TaskStatus`, `WorkerOutput`,
   `WorkerResult`, `TaskFailure`, `PlannerFailure`, `JudgeOutput`, `JudgeVerdict`,
-  `ReviewFailure`, `TraceEvent`. Pydantic v2, frozen, unknown fields rejected.
+  `ReviewFailure`, `TraceEvent`, and the synthesis models `SynthesisOutput`, `FinalReport`,
+  `UnresolvedIssue`. Pydantic v2, frozen, unknown fields rejected.
 - **Graph state** (`orchestrator.state`): a `TypedDict` with reducers so parallel nodes can
   write results, statuses, failures and trace events in the same step without overwriting each
   other. See [ADR 0001](docs/adr/0001-architecture-and-state-design.md).
@@ -51,10 +52,19 @@ blocked. Everything marked *planned* below is not implemented.
   `ORCH_MAX_TASK_RETRIES + 1` attempts, otherwise `abandoned`; dependents never start on a
   rejected result. Every decision is a trace event with its cause (`task_retry_scheduled`,
   `task_abandoned`). See [ADR 0003](docs/adr/0003-judge-and-retries.md).
+- **Synthesizer** (`orchestrator.synthesis`): runs once when nothing is left to dispatch. Only
+  results the judge accepted are given to the model, which returns a `SynthesisOutput`
+  (summary, what each result contributed, its own limitations). The orchestrator wraps it in a
+  `FinalReport` with an outcome (`complete`, `partial`, `failed`) and always appends the
+  unresolved issues it can determine itself: planning failure, abandoned tasks with their last
+  failure or rejection, blocked tasks, unreviewed results. A failed synthesis call (exception,
+  timeout under `ORCH_SYNTHESIZER_TIMEOUT_SECONDS`, invalid output, or a contribution naming a
+  task that was not accepted) is one more unresolved issue, not a crash. See
+  [ADR 0004](docs/adr/0004-synthesizer.md).
 - **Graph** (`orchestrator.graph`):
-  `START -> planner -> scheduler -(Send)-> worker -> judge -> scheduler ... -> END`, run with a
-  recursion limit taken from settings. Dependents of an abandoned task are never dispatched, and
-  a final `run_finished` trace event reports them as blocked.
+  `START -> planner -> scheduler -(Send)-> worker -> judge -> scheduler ... -> synthesizer -> END`,
+  run with a recursion limit taken from settings. Dependents of an abandoned task are never
+  dispatched; the `run_finished` trace event and the final report list them as blocked.
   See [ADR 0002](docs/adr/0002-worker-execution.md).
 - **Settings** (`orchestrator.config`): `ORCH_*` environment variables, validated. See
   [`.env.example`](.env.example).
@@ -62,7 +72,6 @@ blocked. Everything marked *planned* below is not implemented.
 ## Planned
 
 - Recovery: reassignment of abandoned tasks through the planner
-- Final synthesizer: accepted outputs plus unresolved issues
 - Deterministic demo mode with a worker that fails, times out or returns invalid output (the
   pieces exist in tests; there is no demo entry point yet)
 - Tool execution for workers (today only the allowed tool names reach the model)
@@ -91,7 +100,7 @@ On macOS/Linux use `.venv/bin/python` instead of `.venv\Scripts\python`.
 
 ## Running a plan
 
-All three models below are `ScriptedModel`s (deterministic replay, not an LLM). Worker and judge
+All four models below are `ScriptedModel`s (deterministic replay, not an LLM). Worker and judge
 models are keyed by task id so concurrent calls replay deterministically.
 
 ```python
@@ -135,17 +144,36 @@ judge = ScriptedModel.keyed(
     },
     key=task_script_key,
 )
+synthesizer = ScriptedModel(
+    [
+        {
+            "summary": "Three sources found; no outline or draft yet.",
+            "contributions": [{"task_id": "research", "used_for": "source list"}],
+        }
+    ]
+)
 settings = OrchestratorSettings(worker_timeout_seconds=1, max_task_retries=1)
-graph = build_graph(ScriptedModel([plan]), settings, worker_model=workers, judge_model=judge)
+graph = build_graph(
+    ScriptedModel([plan]),
+    settings,
+    worker_model=workers,
+    judge_model=judge,
+    synthesizer_model=synthesizer,
+)
 final = asyncio.run(graph.ainvoke({"objective": "Write a report"}, config=run_config(settings)))
 print(final["task_status"])  # research succeeded, outline abandoned, write pending
 print(final["results"]["research"].attempt)  # 2: revised once with the judge's feedback
 print([(f.task_id, f.attempt, f.kind) for f in final["task_failures"]])  # outline 1 and 2: timeout
-print(final["trace"][-1].detail)  # run_finished: blocked {"write": ["outline"]}
+report = final["final_report"]
+print(report.outcome, report.accepted)  # partial ('research',)
+for issue in report.unresolved:
+    print(issue.kind, issue.task_id, issue.detail)
+# abandoned outline attempt 2 failed (timeout, TimeoutError): no response within 1s
+# blocked write not run: depends on abandoned outline
 ```
 
-`worker_model` and `judge_model` default to the planner's model, which is what a single real
-provider would use.
+`worker_model`, `judge_model` and `synthesizer_model` default to the planner's model, which is
+what a single real provider would use.
 
 ## Layout
 
@@ -160,6 +188,7 @@ src/orchestrator/
   workers/scheduler.py      scheduler node: retry policy, dispatch ready, report blocked
   workers/worker.py         worker node: one attempt under a timeout, failures as data
   judge/judge.py            judge node: concurrent reviews, verdicts and review failures
+  synthesis/synthesizer.py  synthesizer node: final report from accepted results + issues
   providers/base.py         StructuredModel protocol, Message, InvalidModelOutputError
   providers/scripted.py     ScriptedModel (deterministic replay, single or keyed scripts)
 docs/adr/                   architecture decision records

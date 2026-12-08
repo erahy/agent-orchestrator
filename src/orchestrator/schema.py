@@ -189,3 +189,74 @@ class TraceEvent(_Model):
     task_id: TaskId | None = None
     detail: dict[str, JsonValue] = Field(default_factory=dict)
     timestamp: datetime = Field(default_factory=utc_now)
+
+
+class Contribution(_Model):
+    """How one accepted task's result was used in the final answer."""
+
+    task_id: TaskId
+    used_for: NonEmptyStr
+
+
+class SynthesisOutput(_Model):
+    """What the synthesizer's model must return: the combined answer and its own caveats.
+
+    The orchestrator wraps it in a :class:`FinalReport` and adds the unresolved issues it can
+    determine itself (abandoned, blocked and unreviewed tasks), so the model cannot drop them.
+    """
+
+    summary: NonEmptyStr
+    contributions: tuple[Contribution, ...] = ()
+    limitations: tuple[NonEmptyStr, ...] = Field(
+        default=(),
+        description="Gaps, conflicts between results, or doubts the final answer carries.",
+    )
+
+    @field_validator("contributions")
+    @classmethod
+    def _one_contribution_per_task(
+        cls, contributions: tuple[Contribution, ...]
+    ) -> tuple[Contribution, ...]:
+        ids = [contribution.task_id for contribution in contributions]
+        duplicates = sorted({task_id for task_id in ids if ids.count(task_id) > 1})
+        if duplicates:
+            raise ValueError(f"more than one contribution for: {', '.join(duplicates)}")
+        return contributions
+
+
+class IssueKind(StrEnum):
+    PLANNING_FAILED = "planning_failed"
+    ABANDONED = "abandoned"
+    BLOCKED = "blocked"
+    UNREVIEWED = "unreviewed"
+    NOT_FINISHED = "not_finished"
+    """The run ended with the task neither terminal nor blocked (should not happen)."""
+    SYNTHESIS_FAILED = "synthesis_failed"
+    MODEL_NOTED = "model_noted"
+    """A limitation the synthesizer's model reported about the combined answer."""
+
+
+class UnresolvedIssue(_Model):
+    kind: IssueKind
+    task_id: TaskId | None = None
+    detail: NonEmptyStr
+
+
+class RunOutcome(StrEnum):
+    COMPLETE = "complete"
+    """Every task's result was accepted and the synthesis succeeded."""
+    PARTIAL = "partial"
+    """Some results were accepted, but tasks or the synthesis are unresolved."""
+    FAILED = "failed"
+    """No result was accepted (or there was no plan); there is nothing to synthesize."""
+
+
+class FinalReport(_Model):
+    objective: NonEmptyStr
+    outcome: RunOutcome
+    summary: str | None = Field(
+        default=None, description="The model's combined answer; None when synthesis did not run."
+    )
+    accepted: tuple[TaskId, ...] = ()
+    contributions: tuple[Contribution, ...] = ()
+    unresolved: tuple[UnresolvedIssue, ...] = ()

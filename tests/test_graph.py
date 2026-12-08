@@ -23,7 +23,7 @@ from orchestrator.providers import (
 )
 from orchestrator.schema import FailureKind, TaskStatus, TraceEvent
 from orchestrator.workers import task_script_key
-from tests.factories import AcceptingJudge
+from tests.factories import AcceptingJudge, ListingSynthesizer
 
 S = TaskStatus
 
@@ -63,6 +63,7 @@ def run(
         settings,
         worker_model=worker_model,
         judge_model=AcceptingJudge() if judge_model is None else judge_model,
+        synthesizer_model=ListingSynthesizer(),
     )
     return asyncio.run(graph.ainvoke({"objective": plan["objective"]}, config=run_config(settings)))
 
@@ -324,3 +325,31 @@ def test_failed_review_keeps_the_result_and_reports_it_unreviewed() -> None:
     assert "a" not in final["verdicts"]
     assert len(workers.calls_for("a")) == 1, "a judge failure must not cost a worker retry"
     assert run_finished(final["trace"]).detail["unreviewed"] == ["a"]
+
+
+def test_run_ends_with_a_final_report_from_the_synthesizer() -> None:
+    plan = {"objective": "report", "tasks": [task("a"), task("b"), task("c", "b")]}
+    workers = keyed({"a": [ok("a")], "b": [RuntimeError("source offline")]})
+    synthesizer = ScriptedModel(
+        [{"summary": "a only", "contributions": [{"task_id": "a", "used_for": "everything"}]}]
+    )
+    settings = OrchestratorSettings(_env_file=None, max_task_retries=0)
+    graph = build_graph(
+        ScriptedModel([plan]),
+        settings,
+        worker_model=workers,
+        judge_model=AcceptingJudge(),
+        synthesizer_model=synthesizer,
+    )
+    final = asyncio.run(graph.ainvoke({"objective": "report"}, config=run_config(settings)))
+
+    report = final["final_report"]
+    assert report.outcome == "partial"
+    assert report.summary == "a only"
+    assert report.accepted == ("a",)
+    assert [(i.kind, i.task_id) for i in report.unresolved] == [
+        ("abandoned", "b"),
+        ("blocked", "c"),
+    ]
+    assert [e.event for e in final["trace"][-2:]] == ["run_finished", "run_synthesized"]
+    assert len(synthesizer.calls) == 1

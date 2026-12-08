@@ -9,6 +9,7 @@ import operator
 from typing import Annotated, Protocol, Required, TypedDict
 
 from orchestrator.schema import (
+    FinalReport,
     JudgeVerdict,
     Plan,
     PlannerFailure,
@@ -89,3 +90,5 @@ class OrchestratorState(TypedDict, total=False):
     """The judge's verdict on the latest reviewed attempt of each task."""
     review_failures: Annotated[list[ReviewFailure], operator.add]
     trace: Annotated[list[TraceEvent], operator.add]
+    final_report: FinalReport | None
+    """Written once by the synthesizer at the end of the run."""
