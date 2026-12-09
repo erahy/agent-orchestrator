@@ -183,6 +183,7 @@ class JudgeNode:
                             "attempt": outcome.attempt,
                             "kind": outcome.kind.value,
                             "error_type": outcome.error_type,
+                            "message": outcome.message,
                         },
                     )
                 )

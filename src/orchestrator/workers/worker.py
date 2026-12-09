@@ -188,6 +188,7 @@ async def run_worker_attempt(
         "attempt": attempt,
         "kind": failure.kind.value,
         "error_type": failure.error_type,
+        "message": failure.message,
         "elapsed_ms": elapsed_ms,
     }
     return WorkerUpdate(

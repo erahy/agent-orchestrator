@@ -111,6 +111,7 @@ def test_provider_exception_becomes_failure() -> None:
     assert failure.message == "provider unreachable"
     assert [e.event for e in update["trace"]] == ["attempt_started", "attempt_failed"]
     assert update["trace"][1].detail["kind"] == "exception"
+    assert update["trace"][1].detail["message"] == "provider unreachable"
 
 
 def test_slow_model_times_out() -> None:

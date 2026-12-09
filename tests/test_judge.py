@@ -128,6 +128,7 @@ def test_node_reviews_concurrently_and_records_every_outcome() -> None:
         ("result_accepted", "a"),
         ("review_failed", "b"),
     ]
+    assert update["trace"][1].detail["message"] == "judge down"
 
 
 def test_node_with_nothing_to_review_calls_no_model() -> None:

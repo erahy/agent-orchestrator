@@ -6,8 +6,9 @@ result, failed work is retried within fixed bounds, and a synthesizer reports ac
 alongside unresolved issues.
 
 **Status: early.** The planner, parallel workers, judge, bounded retries and the final
-synthesizer run end to end with deterministic scripted models. There is no planner reassignment,
-no demo entry point and no real LLM provider yet. Everything marked *planned* below is not
+synthesizer run end to end with deterministic scripted models, and `python -m orchestrator.demo`
+shows failure handling step by step. There is no planner reassignment and no real LLM provider
+yet. Everything marked *planned* below is not
 implemented.
 
 ## What exists today
@@ -72,10 +73,8 @@ implemented.
 ## Planned
 
 - Recovery: reassignment of abandoned tasks through the planner
-- Deterministic demo mode with a worker that fails, times out or returns invalid output (the
-  pieces exist in tests; there is no demo entry point yet)
 - Tool execution for workers (today only the allowed tool names reach the model)
-- Structured logs, execution trace export, graph visualization
+- Structured logs, execution trace export (JSON), graph visualization
 - Real LLM vendor providers behind `StructuredModel`
 
 ## Setup
@@ -175,6 +174,107 @@ for issue in report.unresolved:
 `worker_model`, `judge_model` and `synthesizer_model` default to the planner's model, which is
 what a single real provider would use.
 
+## Failure demo
+
+```powershell
+.venv\Scripts\python -m orchestrator.demo
+```
+
+Runs a four-task plan with scripted models (no LLM, no network, no randomness; about two seconds
+including interpreter start-up)
+and prints a timeline built from the run's trace, then the final report:
+
+- `sources` raises `ConnectionError` on attempt 1, succeeds on attempt 2 and is accepted;
+- `prices` exceeds the 0.2 s per-attempt timeout on all three attempts and is abandoned;
+- `figures` returns schema-invalid output, then a result the judge asks to revise, then a revised
+  result the judge accepts;
+- `compare` depends on `prices`, so it never runs and is reported as blocked.
+
+Settings are fixed in code (`demo_settings()`), so `ORCH_*` variables and `.env` do not change
+the run. Each failure line says what failed and why (error type and message), how it was
+detected, and the status change; the scheduler lines show the retry decision and its cause, and
+the judge lines the verdict on each recovered result. The actual output, after the plan listing:
+
+```text
+Timeline
+  planner     plan accepted on attempt 1: sources, prices, figures, compare
+
+  scheduler   dispatch sources attempt 1  [pending -> running]
+  scheduler   dispatch prices attempt 1  [pending -> running]
+  scheduler   dispatch figures attempt 1  [pending -> running]
+  worker      sources attempt 1 FAILED (exception)  [running -> failed]
+              why: ConnectionError: search service reset the connection
+              detected: the worker caught the exception raised by the model call
+  worker      prices attempt 1 FAILED (timeout)  [running -> failed]
+              why: TimeoutError: no response within 0.2s
+              detected: the per-attempt deadline expired and the worker cancelled the call
+  worker      figures attempt 1 FAILED (invalid_output)  [running -> failed]
+              why: InvalidModelOutputError: model output is not a valid WorkerOutput: summary: Field
+                required; figures: Extra inputs are not permitted
+              detected: the response did not validate against the WorkerOutput schema
+
+  scheduler   sources: retry as attempt 2  [failed -> retrying]
+              because: attempt 1 failed (exception, ConnectionError)
+  scheduler   prices: retry as attempt 2  [failed -> retrying]
+              because: attempt 1 failed (timeout, TimeoutError)
+  scheduler   figures: retry as attempt 2  [failed -> retrying]
+              because: attempt 1 failed (invalid_output, InvalidModelOutputError)
+  scheduler   dispatch sources attempt 2  [retrying -> running]
+  scheduler   dispatch prices attempt 2  [retrying -> running]
+  scheduler   dispatch figures attempt 2  [retrying -> running]
+  worker      sources attempt 2 returned a valid result  [running -> succeeded]
+  worker      prices attempt 2 FAILED (timeout)  [running -> failed]
+              why: TimeoutError: no response within 0.2s
+              detected: the per-attempt deadline expired and the worker cancelled the call
+  worker      figures attempt 2 returned a valid result  [running -> succeeded]
+  judge       sources attempt 2: verdict accept
+  judge       figures attempt 2: verdict revise
+              - state units for every figure
+              - cite the page each figure comes from
+
+  scheduler   prices: retry as attempt 3  [failed -> retrying]
+              because: attempt 2 failed (timeout, TimeoutError)
+  scheduler   figures: retry as attempt 3  [succeeded -> retrying]
+              because: the judge asked to revise attempt 2: state units for every figure; cite the
+                page each figure comes from
+  scheduler   dispatch prices attempt 3  [retrying -> running]
+  scheduler   dispatch figures attempt 3  [retrying -> running]
+  worker      prices attempt 3 FAILED (timeout)  [running -> failed]
+              why: TimeoutError: no response within 0.2s
+              detected: the per-attempt deadline expired and the worker cancelled the call
+  worker      figures attempt 3 started with the judge's feedback
+              - state units for every figure
+              - cite the page each figure comes from
+  worker      figures attempt 3 returned a valid result  [running -> succeeded]
+  judge       figures attempt 3: verdict accept
+
+  scheduler   prices: ABANDONED, retry budget exhausted after 3 attempt(s)  [failed -> abandoned]
+              last cause: attempt 3 failed (timeout, TimeoutError)
+  scheduler   nothing left to dispatch, run finished
+              succeeded: sources, figures
+              abandoned: prices
+              blocked: compare (waits on abandoned prices)
+
+  synthesizer final report built: outcome partial, accepted sources, figures
+
+Final report
+  outcome:  partial
+  accepted: sources, figures
+  summary:  Two 2026 reports put the average installed heat-pump price at EUR 27,500, with up to 50%
+            covered by the federal subsidy.
+  contributions:
+    sources   the reports the figures come from
+    figures   average price and subsidy rate
+  unresolved issues:
+    abandoned [prices]: attempt 3 failed (timeout, TimeoutError): no response within 0.2s
+    blocked [compare]: not run: depends on abandoned prices
+    model_noted: the figures were not checked against current installer prices
+```
+
+`run_demo()` returns the final graph state and `render_timeline(state)` renders it, so tests
+(`tests/test_demo.py`) assert the exact event sequence and report without parsing stdout. The
+timeline contains no timestamps or durations, so two runs print the same text.
+
 ## Layout
 
 ```
@@ -183,6 +283,7 @@ src/orchestrator/
   schema.py                 domain models
   state.py                  LangGraph state and reducers
   graph.py                  graph assembly and run config
+  demo.py                   deterministic failure demo (python -m orchestrator.demo)
   planning/dependencies.py  plan validation, layers, ready/blocked sets
   planning/planner.py       planner node
   workers/scheduler.py      scheduler node: retry policy, dispatch ready, report blocked

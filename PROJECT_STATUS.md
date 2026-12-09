@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-08 (session 4)
+Last updated: 2026-12-09 (session 5)
 
 ## Objective
 
@@ -20,6 +20,8 @@ src/orchestrator/
                    PlannerFailure, JudgeOutput/JudgeVerdict, ReviewFailure, TraceEvent
                    (Pydantic, frozen, extra fields rejected)
   state.py         OrchestratorState TypedDict with reducers for parallel writes
+  demo.py          python -m orchestrator.demo: scripted four-task failure run, run_demo(),
+                   render_timeline(state) (plain text from the trace + FinalReport)
   graph.py         build_graph(): START -> planner -> scheduler -(Send per ready task)-> worker
                    -> judge -> scheduler ... -> synthesizer -> END; run_config() sets
                    recursion_limit
@@ -62,7 +64,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 7 | Judge node | Done (concurrent reviews, per-review timeout, review failures kept as data) |
 | 8 | Conditional graph routing | Done (accept / revise / retry / abandon in the scheduler; scheduler -> synthesizer when nothing is ready) |
 | 9 | Retry and recovery mechanisms | Partial (planner re-ask; bounded task retries for failures and rejections; no planner reassignment) |
-| 10 | Deterministic failure simulation | Partial (keyed scripts: exception, timeout via Delayed, invalid output, rejected result; no demo entry point) |
+| 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon, blocked) |
 | 11 | Execution tracing | Partial (TraceEvent list in state with retry causes; no export) |
 | 12 | Graph visualization | Not started (Mermaid render confirmed possible) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report) |
@@ -71,7 +73,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 
 Delivery schedule position: Week 1 (Foundations, Dec 3–9). Ahead of plan: judge, retries and the
 synthesizer were scheduled for Weeks 2–4. Still missing for the Definition of done: planner
-reassignment, the demo entry point, trace export, graph visualization, a real provider, Docker.
+reassignment, trace export, graph visualization, a real provider, Docker.
 
 ## Completed tasks
 
@@ -95,10 +97,16 @@ reassignment, the demo entry point, trace export, graph visualization, a real pr
   issue), graph routes scheduler -> synthesizer -> END, `ListingSynthesizer` test double,
   README example updated and run, ADR 0004.
 
+- 2026-12-09: failure demo (`orchestrator.demo`): fixed four-task plan from keyed
+  ScriptedModels with explicit settings (env ignored), timeline rendered from the trace with
+  status transitions, failure causes, detection, retry decisions and verdicts, then the
+  FinalReport; `attempt_failed` and `review_failed` trace events now carry the failure
+  message; README "Failure demo" section with the real output.
+
 ## Remaining tasks
 
 - Reassignment of abandoned tasks through the planner.
-- Deterministic failure demo (fail, timeout, invalid output), trace export, graph visualization.
+- Trace export, graph visualization.
 - Real vendor provider(s) behind StructuredModel.
 - Structured logging, end-to-end tests, Docker.
 
@@ -123,6 +131,9 @@ reassignment, the demo entry point, trace export, graph visualization, a real pr
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-09: `pytest` 170 passed (run twice); `ruff check`, `ruff format --check`, `mypy src`
+(strict, 19 source files) clean; `python -m orchestrator.demo` exits 0.
 
 2026-12-08: `pytest` 161 passed; `ruff check`, `ruff format --check`, `mypy src` (strict, 18
 source files) clean. The README example was run and prints what its comments claim.
@@ -155,17 +166,18 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 ## Recommended next tasks
 
-1. Deterministic failure demo entry point (`python -m orchestrator.demo`): a fixed plan where one
-   worker raises, one times out and one returns invalid output, printing what failed, why, how
-   it was detected, the retry, the judge's verdict on the recovered result and the final report.
-2. Planner reassignment of abandoned tasks (bounded), recorded in the trace and the report.
+1. OpenAI-compatible provider behind `StructuredModel` (user decision 2026-12-09: OpenAI-compatible
+   HTTP first, local Ollama at `http://localhost:11434/v1` as the target for real runs).
+2. Planner reassignment of abandoned tasks (bounded), recorded in the trace and the report; then
+   extend the demo so `prices` is reassigned.
 3. Trace export (JSON) and a Mermaid graph rendering.
 
 ## Exact next step
 
-Add `src/orchestrator/demo.py` with a `__main__` entry (`python -m orchestrator.demo`): build the
-graph from keyed ScriptedModels for a four-task plan (one task fails once then succeeds, one
-times out on every attempt, one returns schema-invalid output then a valid result that the judge
-asks to revise, one depends on the timed-out task), run it with small timeouts, and print a
-readable timeline from the trace plus the `FinalReport`. Expose the run as a function returning
-the final state so a test can assert the exact sequence of events and the report.
+Add `src/orchestrator/providers/openai_compatible.py`: an async `StructuredModel` that calls
+`/chat/completions` with httpx, asks for JSON output (JSON schema of the requested Pydantic model
+in the prompt, `response_format` when supported), validates the reply into the requested schema
+and raises `InvalidModelOutputError` on bad output; bounded retries on 429/5xx/transport errors.
+Base URL, model and optional `SecretStr` key from `ORCH_*` settings (no key needed for Ollama);
+allow `model_provider="openai_compatible"`. Test with `httpx.MockTransport` only; a live run stays
+blocked until Ollama with a pulled model is installed on this PC, and is reported as such.
