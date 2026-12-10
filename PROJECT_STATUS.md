@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-09 (session 5)
+Last updated: 2026-12-10 (session 6)
 
 ## Objective
 
@@ -15,7 +15,8 @@ structured output on purpose.
 
 ```
 src/orchestrator/
-  config.py        OrchestratorSettings (ORCH_* env vars, frozen, range-checked)
+  config.py        OrchestratorSettings (ORCH_* env vars, frozen, range-checked; provider
+                   base URL / model / optional SecretStr key / timeout / retries / format)
   schema.py        Task, Plan, TaskStatus, WorkerOutput/WorkerResult, TaskFailure,
                    PlannerFailure, JudgeOutput/JudgeVerdict, ReviewFailure, TraceEvent
                    (Pydantic, frozen, extra fields rejected)
@@ -45,6 +46,10 @@ src/orchestrator/
     base.py        StructuredModel protocol (async), InvalidModelOutputError
     scripted.py    ScriptedModel: deterministic replay for tests and demo mode (not an LLM);
                    call-order mode (planner) and keyed mode (one script per task id), Delayed
+    openai_compatible.py  OpenAICompatibleModel: httpx client for /chat/completions (Ollama,
+                   OpenAI, vLLM); schema in the system prompt + response_format; bounded
+                   backoff retries on 429/5xx/transport errors; typed provider errors
+    factory.py     build_model(settings) for the openai_compatible provider
 ```
 
 State reducers (ADR 0001, 0003): `results` and `verdicts` merged by task id, highest attempt
@@ -68,12 +73,13 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 11 | Execution tracing | Partial (TraceEvent list in state with retry causes; no export) |
 | 12 | Graph visualization | Not started (Mermaid render confirmed possible) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report) |
-| 14 | Documentation and deployment | Partial (README, ADRs 0001-0004; no Docker) |
+| 14 | Documentation and deployment | Partial (README, ADRs 0001-0005; no Docker) |
+| – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP only, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
 
-Delivery schedule position: Week 1 (Foundations, Dec 3–9). Ahead of plan: judge, retries and the
-synthesizer were scheduled for Weeks 2–4. Still missing for the Definition of done: planner
-reassignment, trace export, graph visualization, a real provider, Docker.
+Delivery schedule position: Week 2 (Core functionality, Dec 10–16). Ahead of plan: judge, retries
+and the synthesizer were scheduled for Weeks 2–4. Still missing for the Definition of done: planner
+reassignment, trace export, graph visualization, a verified live provider run, Docker.
 
 ## Completed tasks
 
@@ -103,11 +109,17 @@ reassignment, trace export, graph visualization, a real provider, Docker.
   FinalReport; `attempt_failed` and `review_failed` trace events now carry the failure
   message; README "Failure demo" section with the real output.
 
+- 2026-12-10: OpenAI-compatible provider (`OpenAICompatibleModel`, `build_model`), new `ORCH_MODEL_*`
+  settings with validation (model name required for the provider, absolute http(s) base URL),
+  `ProviderRequestError` / `ProviderUnavailableError`, 58 new tests over `httpx.MockTransport`
+  including a planner re-ask and a full graph run through the provider, README "Using a real
+  model", ADR 0005.
+
 ## Remaining tasks
 
 - Reassignment of abandoned tasks through the planner.
 - Trace export, graph visualization.
-- Real vendor provider(s) behind StructuredModel.
+- A live run against Ollama (or any OpenAI-compatible server) once one is available here.
 - Structured logging, end-to-end tests, Docker.
 
 ## Known bugs and limitations
@@ -125,12 +137,22 @@ reassignment, trace export, graph visualization, a real provider, Docker.
   raises `GraphRecursionError` and no final report is written.
 - Tools are passed to workers as names in the prompt only; no tool is executed.
 - `task_script_key` relies on the first line of worker and judge prompts (`Task id: <id>`).
-- `model_provider` accepts only `"scripted"` until a real provider exists.
+- The OpenAI-compatible provider has never been run against a live server (no Ollama or API key
+  on this PC). Whether Ollama accepts `response_format: json_schema` is unverified; fall back with
+  `ORCH_MODEL_RESPONSE_FORMAT=json_object`.
+- The planner node has no timeout of its own: worst case is request timeout x (retries + 1) plus
+  backoff, times `ORCH_PLANNER_MAX_ATTEMPTS`. Default 30 s worker/judge timeouts are likely too
+  short for a local CPU model.
+- Reasoning-model `<think>` blocks before the JSON are not stripped (only code fences).
+- One httpx client per `generate` call; no connection reuse between calls.
 - Logging is plain stdlib logging, not structured.
 - langsmith (pulled in by langchain-core) emits a DeprecationWarning on Python 3.14; it is
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-10: `pytest` 228 passed; `ruff check`, `ruff format --check`, `mypy src` (strict, 21
+source files) clean; `python -m orchestrator.demo` exits 0. No live provider run (none available).
 
 2026-12-09: `pytest` 170 passed (run twice); `ruff check`, `ruff format --check`, `mypy src`
 (strict, 19 source files) clean; `python -m orchestrator.demo` exits 0.
@@ -162,22 +184,23 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 - ADR 0004: one synthesizer node at the end; only accepted results are synthesized; the
   orchestrator owns the unresolved-issue list and computes the outcome; a failed synthesis is an
   issue, not an exception.
+- ADR 0005: one OpenAI-compatible HTTP provider (Ollama is the real-run target); schema in the
+  system prompt plus a configurable `response_format`, no automatic format fallback; the provider
+  never re-asks (nodes own re-asks and retries); only transport-level failures are retried.
 - langchain-core is declared as a direct dependency because `graph.py` imports `RunnableConfig`.
 
 ## Recommended next tasks
 
-1. OpenAI-compatible provider behind `StructuredModel` (user decision 2026-12-09: OpenAI-compatible
-   HTTP first, local Ollama at `http://localhost:11434/v1` as the target for real runs).
-2. Planner reassignment of abandoned tasks (bounded), recorded in the trace and the report; then
-   extend the demo so `prices` is reassigned.
-3. Trace export (JSON) and a Mermaid graph rendering.
+1. Planner reassignment of abandoned tasks (bounded), recorded in the trace and the report; extend
+   the demo so `prices` is reassigned.
+2. Trace export (JSON) and a Mermaid graph rendering.
+3. A live run with Ollama once it is installed with a model pulled (CLI entry point taking an
+   objective and `ORCH_MODEL_*` settings).
 
 ## Exact next step
 
-Add `src/orchestrator/providers/openai_compatible.py`: an async `StructuredModel` that calls
-`/chat/completions` with httpx, asks for JSON output (JSON schema of the requested Pydantic model
-in the prompt, `response_format` when supported), validates the reply into the requested schema
-and raises `InvalidModelOutputError` on bad output; bounded retries on 429/5xx/transport errors.
-Base URL, model and optional `SecretStr` key from `ORCH_*` settings (no key needed for Ollama);
-allow `model_provider="openai_compatible"`. Test with `httpx.MockTransport` only; a live run stays
-blocked until Ollama with a pulled model is installed on this PC, and is reported as such.
+Add planner reassignment: when the scheduler abandons a task, ask the planner (bounded by a new
+`ORCH_MAX_REASSIGNMENTS`, default 1) for a replacement task for the same objective slice, given the
+failure history; insert it into the plan with the abandoned task's dependants re-pointed to it,
+record `task_reassigned` in the trace and list the reassignment in the FinalReport. Extend the
+failure demo so `prices` is reassigned and succeeds, and cover the loop bound with tests.

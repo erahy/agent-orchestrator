@@ -2,8 +2,9 @@
 
 Agents depend only on :class:`StructuredModel`. A provider turns messages plus a Pydantic schema
 into a validated instance of that schema, or raises :class:`InvalidModelOutputError` when the
-model's response does not validate. Other provider errors (network, auth, rate limits) propagate
-as ordinary exceptions for the calling node to record.
+model's response does not validate. Transport and API failures raise a :class:`ProviderError`
+subclass (or, for test doubles, any exception); the calling node records them like any other
+exception. Only :class:`InvalidModelOutputError` triggers a re-ask.
 """
 
 from collections.abc import Sequence
@@ -44,6 +45,30 @@ class InvalidModelOutputError(Exception):
             for detail in error.errors(include_url=False)
         ]
         return cls(schema_name, raw_output, messages)
+
+
+class ProviderError(Exception):
+    """The provider could not produce a response (as opposed to producing an invalid one)."""
+
+
+class ProviderRequestError(ProviderError):
+    """The endpoint rejected the request (an HTTP 4xx other than 429). Retrying cannot help."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        self.status_code = status_code
+        self.detail = detail
+        super().__init__(f"model request rejected with HTTP {status_code}: {detail}")
+
+
+class ProviderUnavailableError(ProviderError):
+    """Rate limits (429), server errors (5xx) or transport errors persisted through every
+    attempt."""
+
+    def __init__(self, attempts: int, cause: str, status_code: int | None = None) -> None:
+        self.attempts = attempts
+        self.cause = cause
+        self.status_code = status_code
+        super().__init__(f"model endpoint unavailable after {attempts} attempt(s): {cause}")
 
 
 class StructuredModel(Protocol):

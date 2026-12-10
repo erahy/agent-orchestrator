@@ -7,8 +7,9 @@ alongside unresolved issues.
 
 **Status: early.** The planner, parallel workers, judge, bounded retries and the final
 synthesizer run end to end with deterministic scripted models, and `python -m orchestrator.demo`
-shows failure handling step by step. There is no planner reassignment and no real LLM provider
-yet. Everything marked *planned* below is not
+shows failure handling step by step. An OpenAI-compatible HTTP provider exists and is tested
+against a mocked endpoint only; no live model run has been verified yet. There is no planner
+reassignment. Everything marked *planned* below is not
 implemented.
 
 ## What exists today
@@ -29,7 +30,9 @@ implemented.
   provider for tests and demo mode. `ScriptedModel` is not an LLM; it replays pre-scripted
   responses, including malformed output, exceptions and delayed (slow) responses. Scripts can
   be keyed (for workers, by task id) so concurrent callers each replay their own script
-  whatever order they are scheduled in.
+  whatever order they are scheduled in. `OpenAICompatibleModel` calls any OpenAI-compatible
+  `/chat/completions` endpoint (see [Using a real model](#using-a-real-model) and
+  [ADR 0005](docs/adr/0005-openai-compatible-provider.md)).
 - **Planner node** (`orchestrator.planning.planner`): asks the model for a `Plan`, validates
   the schema and the dependency graph, records each rejected attempt as a `PlannerFailure`,
   and re-asks up to a configured limit. It never raises for bad output.
@@ -67,7 +70,8 @@ implemented.
   run with a recursion limit taken from settings. Dependents of an abandoned task are never
   dispatched; the `run_finished` trace event and the final report list them as blocked.
   See [ADR 0002](docs/adr/0002-worker-execution.md).
-- **Settings** (`orchestrator.config`): `ORCH_*` environment variables, validated. See
+- **Settings** (`orchestrator.config`): `ORCH_*` environment variables, validated, including
+  the model endpoint for the HTTP provider. See
   [`.env.example`](.env.example).
 
 ## Planned
@@ -75,7 +79,7 @@ implemented.
 - Recovery: reassignment of abandoned tasks through the planner
 - Tool execution for workers (today only the allowed tool names reach the model)
 - Structured logs, execution trace export (JSON), graph visualization
-- Real LLM vendor providers behind `StructuredModel`
+- A verified live run against a real model (Ollama or a hosted API)
 
 ## Setup
 
@@ -173,6 +177,57 @@ for issue in report.unresolved:
 
 `worker_model`, `judge_model` and `synthesizer_model` default to the planner's model, which is
 what a single real provider would use.
+
+## Using a real model
+
+`OpenAICompatibleModel` talks to any server that implements the OpenAI `/chat/completions` API;
+the default base URL is a local [Ollama](https://ollama.com) server. **Not yet verified live:**
+the provider is tested only against `httpx.MockTransport` (request shape, JSON parsing, retries,
+error mapping, a full graph run); no run against Ollama or a hosted API has been made on the
+development machine yet.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ORCH_MODEL_PROVIDER` | `scripted` | set to `openai_compatible` |
+| `ORCH_MODEL_BASE_URL` | `http://localhost:11434/v1` | API base URL; `/chat/completions` is appended |
+| `ORCH_MODEL_NAME` | none (required) | model sent in each request |
+| `ORCH_MODEL_API_KEY` | unset | bearer token; the header is sent only when set |
+| `ORCH_MODEL_REQUEST_TIMEOUT_SECONDS` | `60` | timeout of one HTTP request |
+| `ORCH_MODEL_MAX_RETRIES` | `2` | extra attempts after 429, 5xx or a transport error |
+| `ORCH_MODEL_RETRY_BASE_DELAY_SECONDS` | `1` | first backoff delay, doubled per retry |
+| `ORCH_MODEL_RESPONSE_FORMAT` | `json_schema` | `json_schema`, `json_object` or `none` |
+
+Example with Ollama (after `ollama pull llama3.1:8b`):
+
+```powershell
+$env:ORCH_MODEL_PROVIDER = "openai_compatible"
+$env:ORCH_MODEL_NAME = "llama3.1:8b"
+$env:ORCH_WORKER_TIMEOUT_SECONDS = "120"   # local models are often slower than the 30s default
+$env:ORCH_JUDGE_TIMEOUT_SECONDS = "120"
+$env:ORCH_SYNTHESIZER_TIMEOUT_SECONDS = "180"
+```
+
+```python
+import asyncio
+
+from orchestrator.config import OrchestratorSettings
+from orchestrator.graph import build_graph, run_config
+from orchestrator.providers import build_model
+
+settings = OrchestratorSettings()
+graph = build_graph(build_model(settings), settings)  # one model for every role
+objective = "Compare three vector databases and recommend one"
+final = asyncio.run(graph.ainvoke({"objective": objective}, config=run_config(settings)))
+print(final["final_report"])
+```
+
+Every request puts the JSON schema of the expected output in the system prompt and, by default,
+also sends it as `response_format: {"type": "json_schema", ...}`. If a server rejects that, set
+`ORCH_MODEL_RESPONSE_FORMAT=json_object` (JSON mode) or `none`. Replies that are not valid JSON
+for the schema (one surrounding ```` ```json ```` fence is tolerated) raise
+`InvalidModelOutputError`, so the planner re-asks and workers retry as with scripted models.
+HTTP 429, 5xx and connection errors are retried with backoff; any other 4xx (wrong model name,
+bad key) fails at once with `ProviderRequestError`. The API key is never logged.
 
 ## Failure demo
 
@@ -292,6 +347,8 @@ src/orchestrator/
   synthesis/synthesizer.py  synthesizer node: final report from accepted results + issues
   providers/base.py         StructuredModel protocol, Message, InvalidModelOutputError
   providers/scripted.py     ScriptedModel (deterministic replay, single or keyed scripts)
+  providers/openai_compatible.py  OpenAICompatibleModel (/chat/completions over httpx)
+  providers/factory.py      build_model(settings)
 docs/adr/                   architecture decision records
 tests/
 ```

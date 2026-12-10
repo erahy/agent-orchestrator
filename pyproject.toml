@@ -9,6 +9,7 @@ description = "Multi-agent orchestration (planner, workers, judge, recovery) bui
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "httpx>=0.28,<1",
     "langchain-core>=1.0,<2",
     "langgraph>=1.2,<2",
     "pydantic>=2.11,<3",
