@@ -73,6 +73,7 @@ def test_graph_compiles_with_all_nodes(
         "scheduler",
         "worker",
         "judge",
+        "reassign",
         "synthesizer",
         "__end__",
     }

@@ -55,8 +55,12 @@ def run(
     retries: int = 0,
     judge_model: StructuredModel | None = None,
 ) -> dict[str, Any]:
+    # Reassignment is off here so abandoned tasks stay final; tests/test_reassignment.py covers it.
     settings = OrchestratorSettings(
-        _env_file=None, worker_timeout_seconds=timeout, max_task_retries=retries
+        _env_file=None,
+        worker_timeout_seconds=timeout,
+        max_task_retries=retries,
+        max_reassignments=0,
     )
     graph = build_graph(
         ScriptedModel([dict(plan)]),
@@ -333,7 +337,7 @@ def test_run_ends_with_a_final_report_from_the_synthesizer() -> None:
     synthesizer = ScriptedModel(
         [{"summary": "a only", "contributions": [{"task_id": "a", "used_for": "everything"}]}]
     )
-    settings = OrchestratorSettings(_env_file=None, max_task_retries=0)
+    settings = OrchestratorSettings(_env_file=None, max_task_retries=0, max_reassignments=0)
     graph = build_graph(
         ScriptedModel([plan]),
         settings,

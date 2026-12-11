@@ -7,7 +7,10 @@ tasks into:
   given to the model to combine.
 - **unreviewed**: ``succeeded`` but the judge's review failed. The result is kept in state but is
   not used in the answer.
-- **abandoned**: the retry budget ran out; the issue carries the last failure or rejection.
+- **abandoned**: the retry budget ran out; the issue carries the last failure or rejection. A task
+  the planner reassigned is not an issue itself: its replacement now stands for that part of the
+  objective and is reported on its own (accepted, or as an issue). The report still lists every
+  reassignment, accepted or failed, in ``FinalReport.reassignments``.
 - **blocked**: never ran because an upstream task was abandoned.
 
 The model returns a :class:`SynthesisOutput` (summary, how each accepted result was used, its own
@@ -26,15 +29,14 @@ from typing import TypedDict
 from pydantic import JsonValue, ValidationError
 
 from orchestrator.planning.dependencies import blocked_tasks
+from orchestrator.planning.reassignment import abandon_reason, reassigned_to
 from orchestrator.providers.base import InvalidModelOutputError, Message, Role, StructuredModel
 from orchestrator.schema import (
     FinalReport,
     IssueKind,
-    JudgeVerdict,
     Plan,
     RunOutcome,
     SynthesisOutput,
-    TaskFailure,
     TaskStatus,
     TraceEvent,
     UnresolvedIssue,
@@ -103,11 +105,12 @@ def task_issues(state: OrchestratorState) -> list[UnresolvedIssue]:
 
     statuses = state.get("task_status", {})
     accepted = {result.task_id for result in accepted_results(state)}
+    replaced = reassigned_to(state.get("reassignments", ()))
     blocked = blocked_tasks(plan, statuses)
     issues: list[UnresolvedIssue] = []
     for task in plan.tasks:
         status = statuses.get(task.id)
-        if task.id in accepted:
+        if task.id in accepted or (status is TaskStatus.ABANDONED and task.id in replaced):
             continue
         if status is TaskStatus.SUCCEEDED:
             issues.append(
@@ -122,7 +125,7 @@ def task_issues(state: OrchestratorState) -> list[UnresolvedIssue]:
                 UnresolvedIssue(
                     kind=IssueKind.ABANDONED,
                     task_id=task.id,
-                    detail=_abandon_reason(state, task.id),
+                    detail=abandon_reason(state, task.id),
                 )
             )
         elif task.id in blocked:
@@ -178,6 +181,7 @@ async def synthesize(
     accepted = accepted_results(state)
     issues = task_issues(state)
     accepted_ids = tuple(result.task_id for result in accepted)
+    reassignments = tuple(state.get("reassignments", ()))
 
     if plan is None or not accepted:
         report = FinalReport(
@@ -185,6 +189,7 @@ async def synthesize(
             outcome=RunOutcome.FAILED,
             accepted=accepted_ids,
             unresolved=tuple(issues),
+            reassignments=reassignments,
         )
         return _update(report, model_called=False)
 
@@ -223,6 +228,7 @@ async def synthesize(
             outcome=RunOutcome.PARTIAL,
             accepted=accepted_ids,
             unresolved=tuple(issues),
+            reassignments=reassignments,
         )
         return _update(report, model_called=True)
 
@@ -237,6 +243,7 @@ async def synthesize(
         accepted=accepted_ids,
         contributions=output.contributions,
         unresolved=all_issues,
+        reassignments=reassignments,
     )
     return _update(report, model_called=True)
 
@@ -254,28 +261,6 @@ class SynthesizerNode:
         return await synthesize(state, model=self.model, timeout_seconds=self.timeout_seconds)
 
 
-def _abandon_reason(state: OrchestratorState, task_id: str) -> str:
-    """The cause of the task's last unsuccessful attempt: a failure or the judge's rejection."""
-    failures = [f for f in state.get("task_failures", ()) if f.task_id == task_id]
-    last_failure: TaskFailure | None = max(failures, key=lambda f: f.attempt, default=None)
-    verdict: JudgeVerdict | None = state.get("verdicts", {}).get(task_id)
-    if (
-        verdict is not None
-        and verdict.decision is not Verdict.ACCEPT
-        and (last_failure is None or verdict.attempt > last_failure.attempt)
-    ):
-        return (
-            f"attempt {verdict.attempt} rejected by the judge ({verdict.decision.value}): "
-            f"{'; '.join(verdict.reasons)}"
-        )
-    if last_failure is not None:
-        return (
-            f"attempt {last_failure.attempt} failed ({last_failure.kind.value}, "
-            f"{last_failure.error_type}): {last_failure.message}"
-        )
-    return "abandoned without a recorded failure or rejection"
-
-
 def _synthesis_failure(detail: str) -> UnresolvedIssue:
     return UnresolvedIssue(kind=IssueKind.SYNTHESIS_FAILED, detail=detail)
 
@@ -288,6 +273,9 @@ def _update(report: FinalReport, *, model_called: bool) -> SynthesizerUpdate:
         "unresolved": [
             {"kind": issue.kind.value, "task_id": issue.task_id} for issue in report.unresolved
         ],
+        "reassigned": {
+            r.abandoned_id: r.replacement_id for r in report.reassignments if r.accepted
+        },
     }
     logger.info(
         "run %s: %d accepted, %d unresolved",

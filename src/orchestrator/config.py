@@ -61,6 +61,15 @@ class OrchestratorSettings(BaseSettings):
         le=5,
         description="Planner model calls per run, including re-asks after a rejected plan.",
     )
+    max_reassignments: int = Field(
+        default=1,
+        ge=0,
+        le=5,
+        description=(
+            "Replacement tasks the planner may add for one originally planned task after it is "
+            "abandoned (counted along the whole line of replacements); 0 disables reassignment."
+        ),
+    )
     model_provider: ModelProviderName = Field(
         default="scripted",
         description="Which StructuredModel implementation to use.",

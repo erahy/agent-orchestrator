@@ -5,19 +5,18 @@ breaks an objective into dependent tasks, workers run them in parallel, a judge 
 result, failed work is retried within fixed bounds, and a synthesizer reports accepted outputs
 alongside unresolved issues.
 
-**Status: early.** The planner, parallel workers, judge, bounded retries and the final
-synthesizer run end to end with deterministic scripted models, and `python -m orchestrator.demo`
-shows failure handling step by step. An OpenAI-compatible HTTP provider exists and is tested
-against a mocked endpoint only; no live model run has been verified yet. There is no planner
-reassignment. Everything marked *planned* below is not
-implemented.
+**Status: early.** The planner, parallel workers, judge, bounded retries, planner reassignment of
+abandoned tasks and the final synthesizer run end to end with deterministic scripted models, and
+`python -m orchestrator.demo` shows failure handling step by step. An OpenAI-compatible HTTP
+provider exists and is tested against a mocked endpoint only; no live model run has been verified
+yet. Everything marked *planned* below is not implemented.
 
 ## What exists today
 
 - **Domain schema** (`orchestrator.schema`): `Task`, `Plan`, `TaskStatus`, `WorkerOutput`,
   `WorkerResult`, `TaskFailure`, `PlannerFailure`, `JudgeOutput`, `JudgeVerdict`,
-  `ReviewFailure`, `TraceEvent`, and the synthesis models `SynthesisOutput`, `FinalReport`,
-  `UnresolvedIssue`. Pydantic v2, frozen, unknown fields rejected.
+  `ReviewFailure`, `Reassignment`, `TraceEvent`, and the synthesis models `SynthesisOutput`,
+  `FinalReport`, `UnresolvedIssue`. Pydantic v2, frozen, unknown fields rejected.
 - **Graph state** (`orchestrator.state`): a `TypedDict` with reducers so parallel nodes can
   write results, statuses, failures and trace events in the same step without overwriting each
   other. See [ADR 0001](docs/adr/0001-architecture-and-state-design.md).
@@ -56,19 +55,35 @@ implemented.
   `ORCH_MAX_TASK_RETRIES + 1` attempts, otherwise `abandoned`; dependents never start on a
   rejected result. Every decision is a trace event with its cause (`task_retry_scheduled`,
   `task_abandoned`). See [ADR 0003](docs/adr/0003-judge-and-retries.md).
+- **Reassignment** (`orchestrator.planning.reassignment`): when a task is abandoned and its
+  lineage (the originally planned task and its replacements) has used fewer than
+  `ORCH_MAX_REASSIGNMENTS` replacements (default 1, 0 disables), the scheduler hands it to the
+  `reassign` node, which asks the planner's model for one replacement `Task`, giving it the
+  objective, the plan, the abandoned task and its failure history (failures and judge
+  rejections). A reply is used only if it is a valid `Task` with a new id, depends on no abandoned
+  task and keeps the plan acyclic; it is inserted into the plan and the abandoned task's
+  dependants are re-pointed to it, so they run on its result. The abandoned task stays in the
+  plan as `abandoned`. An unusable reply is not re-asked: it is recorded as
+  `reassignment_failed` and the task and its dependants are reported as before; a spent budget
+  is recorded the same way, so a replacement of a replacement cannot loop. See
+  [ADR 0006](docs/adr/0006-planner-reassignment.md).
 - **Synthesizer** (`orchestrator.synthesis`): runs once when nothing is left to dispatch. Only
   results the judge accepted are given to the model, which returns a `SynthesisOutput`
   (summary, what each result contributed, its own limitations). The orchestrator wraps it in a
   `FinalReport` with an outcome (`complete`, `partial`, `failed`) and always appends the
   unresolved issues it can determine itself: planning failure, abandoned tasks with their last
-  failure or rejection, blocked tasks, unreviewed results. A failed synthesis call (exception,
-  timeout under `ORCH_SYNTHESIZER_TIMEOUT_SECONDS`, invalid output, or a contribution naming a
-  task that was not accepted) is one more unresolved issue, not a crash. See
+  failure or rejection, blocked tasks, unreviewed results. The report lists every reassignment;
+  an abandoned task whose replacement was accepted is not an unresolved issue. A failed
+  synthesis call (exception, timeout under `ORCH_SYNTHESIZER_TIMEOUT_SECONDS`, invalid output,
+  or a contribution naming a task that was not accepted) is one more unresolved issue, not a
+  crash. See
   [ADR 0004](docs/adr/0004-synthesizer.md).
 - **Graph** (`orchestrator.graph`):
   `START -> planner -> scheduler -(Send)-> worker -> judge -> scheduler ... -> synthesizer -> END`,
-  run with a recursion limit taken from settings. Dependents of an abandoned task are never
-  dispatched; the `run_finished` trace event and the final report list them as blocked.
+  with `scheduler -> reassign -> scheduler` when an abandoned task is handed to the planner,
+  run with a recursion limit taken from settings. Dependents of an abandoned task that is not
+  replaced are never dispatched; the `run_finished` trace event and the final report list them
+  as blocked.
   See [ADR 0002](docs/adr/0002-worker-execution.md).
 - **Settings** (`orchestrator.config`): `ORCH_*` environment variables, validated, including
   the model endpoint for the HTTP provider. See
@@ -76,7 +91,6 @@ implemented.
 
 ## Planned
 
-- Recovery: reassignment of abandoned tasks through the planner
 - Tool execution for workers (today only the allowed tool names reach the model)
 - Structured logs, execution trace export (JSON), graph visualization
 - A verified live run against a real model (Ollama or a hosted API)
@@ -155,7 +169,8 @@ synthesizer = ScriptedModel(
         }
     ]
 )
-settings = OrchestratorSettings(worker_timeout_seconds=1, max_task_retries=1)
+# max_reassignments=0: outline stays abandoned (the failure demo below shows reassignment).
+settings = OrchestratorSettings(worker_timeout_seconds=1, max_task_retries=1, max_reassignments=0)
 graph = build_graph(
     ScriptedModel([plan]),
     settings,
@@ -235,20 +250,24 @@ bad key) fails at once with `ProviderRequestError`. The API key is never logged.
 .venv\Scripts\python -m orchestrator.demo
 ```
 
-Runs a four-task plan with scripted models (no LLM, no network, no randomness; about two seconds
-including interpreter start-up)
-and prints a timeline built from the run's trace, then the final report:
+Runs a four-task plan (five tasks after the reassignment) with scripted models (no LLM, no
+network, no randomness; about two seconds including interpreter start-up) and prints a timeline
+built from the run's trace, then the final report:
 
 - `sources` raises `ConnectionError` on attempt 1, succeeds on attempt 2 and is accepted;
-- `prices` exceeds the 0.2 s per-attempt timeout on all three attempts and is abandoned;
+- `prices` exceeds the 0.2 s per-attempt timeout on all three attempts and is abandoned; the
+  planner replaces it with `quotes` (installer quotes instead of the price feed), which succeeds
+  and is accepted;
 - `figures` returns schema-invalid output, then a result the judge asks to revise, then a revised
   result the judge accepts;
-- `compare` depends on `prices`, so it never runs and is reported as blocked.
+- `compare` depended on `prices`; it is re-pointed to `quotes` and runs once `quotes` is
+  accepted, so the run ends `complete` with the reassignment listed in the report.
 
 Settings are fixed in code (`demo_settings()`), so `ORCH_*` variables and `.env` do not change
 the run. Each failure line says what failed and why (error type and message), how it was
 detected, and the status change; the scheduler lines show the retry decision and its cause, and
-the judge lines the verdict on each recovered result. The actual output, after the plan listing:
+the judge lines the verdict on each recovered result, and the `reassign` line the replacement and
+the re-pointed tasks. The actual output, after the plan listing:
 
 ```text
 Timeline
@@ -305,25 +324,41 @@ Timeline
 
   scheduler   prices: ABANDONED, retry budget exhausted after 3 attempt(s)  [failed -> abandoned]
               last cause: attempt 3 failed (timeout, TimeoutError)
-  scheduler   nothing left to dispatch, run finished
-              succeeded: sources, figures
-              abandoned: prices
-              blocked: compare (waits on abandoned prices)
 
-  synthesizer final report built: outcome partial, accepted sources, figures
+  reassign    prices: REASSIGNED to new task quotes  [quotes: pending]
+              because: attempt 3 failed (timeout, TimeoutError): no response within 0.2s
+              new task: Collect installer quotes (depends on none)
+              re-pointed to quotes: compare
+
+  scheduler   dispatch quotes attempt 1  [pending -> running]
+  worker      quotes attempt 1 returned a valid result  [running -> succeeded]
+  judge       quotes attempt 1: verdict accept
+
+  scheduler   dispatch compare attempt 1  [pending -> running]
+  worker      compare attempt 1 returned a valid result  [running -> succeeded]
+  judge       compare attempt 1: verdict accept
+
+  scheduler   nothing left to dispatch, run finished
+              succeeded: sources, quotes, figures, compare
+              abandoned: prices (reassigned to quotes)
+
+  synthesizer final report built: outcome complete, accepted sources, quotes, figures, compare
 
 Final report
-  outcome:  partial
-  accepted: sources, figures
+  outcome:  complete
+  accepted: sources, quotes, figures, compare
   summary:  Two 2026 reports put the average installed heat-pump price at EUR 27,500, with up to 50%
-            covered by the federal subsidy.
+            covered by the federal subsidy; current installer quotes are 5.5% higher (median EUR
+            29,000).
   contributions:
     sources   the reports the figures come from
     figures   average price and subsidy rate
-  unresolved issues:
-    abandoned [prices]: attempt 3 failed (timeout, TimeoutError): no response within 0.2s
-    blocked [compare]: not run: depends on abandoned prices
-    model_noted: the figures were not checked against current installer prices
+    quotes    current market price
+    compare   reported versus quoted price
+  reassignments:
+    prices    replaced by quotes
+      after: attempt 3 failed (timeout, TimeoutError): no response within 0.2s
+  unresolved issues: none
 ```
 
 `run_demo()` returns the final graph state and `render_timeline(state)` renders it, so tests
@@ -341,7 +376,9 @@ src/orchestrator/
   demo.py                   deterministic failure demo (python -m orchestrator.demo)
   planning/dependencies.py  plan validation, layers, ready/blocked sets
   planning/planner.py       planner node
-  workers/scheduler.py      scheduler node: retry policy, dispatch ready, report blocked
+  planning/reassignment.py  reassign node: one replacement task for an abandoned task
+  workers/scheduler.py      scheduler node: retry policy, reassignment budget, dispatch ready,
+                            report blocked
   workers/worker.py         worker node: one attempt under a timeout, failures as data
   judge/judge.py            judge node: concurrent reviews, verdicts and review failures
   synthesis/synthesizer.py  synthesizer node: final report from accepted results + issues

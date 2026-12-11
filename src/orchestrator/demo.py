@@ -4,10 +4,13 @@ Every model here is a :class:`ScriptedModel` (deterministic replay, not an LLM) 
 over the network. The four-task plan is scripted so that, in one run:
 
 - ``sources`` raises an exception on attempt 1, succeeds on attempt 2 and is accepted;
-- ``prices`` exceeds the per-attempt timeout on every attempt and is abandoned;
+- ``prices`` exceeds the per-attempt timeout on every attempt and is abandoned; the planner
+  replaces it with ``quotes`` (installer quotes instead of the price feed), which succeeds and is
+  accepted;
 - ``figures`` returns schema-invalid output, then a result the judge asks to revise, then a
   revised result the judge accepts;
-- ``compare`` depends on ``prices`` and is never run (blocked).
+- ``compare`` depended on ``prices``; it is re-pointed to ``quotes`` and runs once that result is
+  accepted.
 
 :func:`run_demo` returns the final graph state, :func:`render_timeline` turns its trace and final
 report into plain text, and :func:`main` prints that text.
@@ -61,6 +64,17 @@ DEMO_PLAN: Final[dict[str, JsonValue]] = {
     ],
 }
 
+DEMO_REPLACEMENT: Final[dict[str, JsonValue]] = {
+    "id": "quotes",
+    "title": "Collect installer quotes",
+    "instructions": (
+        "Collect published 2026 installed-price quotes from installer websites instead of the "
+        "price feed, and report their median."
+    ),
+    "required_tools": ["search"],
+}
+"""The planner's reply when asked to replace the abandoned ``prices`` task."""
+
 WORKER_TIMEOUT_SECONDS: Final = 0.2
 
 _TOO_SLOW: Final = Delayed(5.0, {"summary": "price feed answered too late"})
@@ -90,6 +104,22 @@ WORKER_SCRIPTS: Final[dict[str, list[ScriptedResponse]]] = {
             },
         },
     ],
+    "quotes": [
+        {
+            "summary": "12 installer quotes for 2026, median installed price EUR 29,000",
+            "data": {"quotes": 12, "median_price_eur": 29000},
+        }
+    ],
+    "compare": [
+        {
+            "summary": "Current quotes (median EUR 29,000) are 5.5% above the reported EUR 27,500",
+            "data": {
+                "reported_average_eur": 27500,
+                "quoted_median_eur": 29000,
+                "difference_percent": 5.5,
+            },
+        }
+    ],
 }
 
 JUDGE_SCRIPTS: Final[dict[str, list[ScriptedResponse]]] = {
@@ -101,18 +131,22 @@ JUDGE_SCRIPTS: Final[dict[str, list[ScriptedResponse]]] = {
         },
         {"decision": "accept"},
     ],
+    "quotes": [{"decision": "accept"}],
+    "compare": [{"decision": "accept"}],
 }
 
 SYNTHESIS: Final[dict[str, JsonValue]] = {
     "summary": (
         "Two 2026 reports put the average installed heat-pump price at EUR 27,500, with up to "
-        "50% covered by the federal subsidy."
+        "50% covered by the federal subsidy; current installer quotes are 5.5% higher (median "
+        "EUR 29,000)."
     ),
     "contributions": [
         {"task_id": "sources", "used_for": "the reports the figures come from"},
         {"task_id": "figures", "used_for": "average price and subsidy rate"},
+        {"task_id": "quotes", "used_for": "current market price"},
+        {"task_id": "compare", "used_for": "reported versus quoted price"},
     ],
-    "limitations": ["the figures were not checked against current installer prices"],
 }
 
 _DETECTED_BY: Final = {
@@ -129,7 +163,7 @@ _STATUS_AFTER: Final = {
     "task_abandoned": TaskStatus.ABANDONED,
 }
 
-_NEW_STEP_NODES: Final = frozenset({"planner", "scheduler", "synthesizer"})
+_NEW_STEP_NODES: Final = frozenset({"planner", "scheduler", "reassign", "synthesizer"})
 
 _WIDTH: Final = 100
 _NODE_COLUMN: Final = 12
@@ -149,6 +183,7 @@ def demo_settings(
         judge_timeout_seconds=1.0,
         synthesizer_timeout_seconds=1.0,
         planner_max_attempts=1,
+        max_reassignments=1,
         model_provider="scripted",
     )
 
@@ -157,7 +192,7 @@ async def run_demo(*, worker_timeout_seconds: float = WORKER_TIMEOUT_SECONDS) ->
     """Run the scripted four-task plan and return the final graph state."""
     settings = demo_settings(worker_timeout_seconds=worker_timeout_seconds)
     graph = build_graph(
-        ScriptedModel([DEMO_PLAN], name="planner"),
+        ScriptedModel([DEMO_PLAN, DEMO_REPLACEMENT], name="planner"),
         settings,
         worker_model=ScriptedModel.keyed(WORKER_SCRIPTS, key=task_script_key, name="workers"),
         judge_model=ScriptedModel.keyed(JUDGE_SCRIPTS, key=task_script_key, name="judge"),
@@ -192,19 +227,28 @@ def render_timeline(state: OrchestratorState) -> str:
     Only data that is the same on every run is shown (no timestamps or elapsed times).
     """
     plan = state.get("plan")
+    replaces = {
+        r.replacement_id: r.abandoned_id
+        for r in state.get("reassignments", ())
+        if r.replacement_id is not None
+    }
     lines = [f"Objective: {state['objective']}", ""]
     if plan is not None:
-        lines.append("Plan")
+        lines.append("Plan (as it stood at the end of the run)")
         for task in plan.tasks:
-            after = f"  (depends on {', '.join(task.depends_on)})" if task.depends_on else ""
+            notes = [f"depends on {', '.join(task.depends_on)}"] if task.depends_on else []
+            if task.id in replaces:
+                notes.append(f"replaces {replaces[task.id]}")
+            after = f"  ({'; '.join(notes)})" if notes else ""
             lines.append(f"  {task.id:<10}{task.title}{after}")
         lines.append("")
 
     lines.append("Timeline")
     statuses: dict[str, TaskStatus] = {}
+    replaced: dict[str, str] = {}
     previous_node = ""
     for event in ordered_trace(state):
-        text, details = _describe(event, statuses)
+        text, details = _describe(event, statuses, replaced)
         if text is None:
             continue
         task_id = event.task_id
@@ -240,8 +284,13 @@ def _by_task(block: list[TraceEvent], position: dict[str, int]) -> list[TraceEve
     return sorted(block, key=lambda e: position.get(e.task_id or "", len(position)))
 
 
-def _describe(event: TraceEvent, statuses: dict[str, TaskStatus]) -> tuple[str | None, list[str]]:
-    """One-line description of an event and its indented detail lines; ``None`` to skip it."""
+def _describe(
+    event: TraceEvent, statuses: dict[str, TaskStatus], replaced: dict[str, str]
+) -> tuple[str | None, list[str]]:
+    """One-line description of an event and its indented detail lines; ``None`` to skip it.
+
+    ``statuses`` and ``replaced`` (abandoned task -> replacement) are updated as events are seen.
+    """
     detail, task_id = event.detail, event.task_id
     match event.event:
         case "planning_started":
@@ -284,11 +333,30 @@ def _describe(event: TraceEvent, statuses: dict[str, TaskStatus]) -> tuple[str |
             ]
         case "task_abandoned":
             return f"{task_id}: ABANDONED, {detail['reason']}", [f"last cause: {_cause(detail)}"]
+        case "task_reassigned":
+            replacement = str(detail["replacement"])
+            statuses[replacement] = TaskStatus.PENDING
+            replaced[str(task_id)] = replacement
+            after = _listing(detail.get("depends_on"))
+            return f"{task_id}: REASSIGNED to new task {replacement}  [{replacement}: pending]", [
+                f"because: {detail['reason']}",
+                f"new task: {detail['title']} (depends on {after})",
+                f"re-pointed to {replacement}: {_listing(detail.get('repointed'))}",
+            ]
+        case "reassignment_failed":
+            return f"{task_id}: reassignment FAILED", [
+                f"why: {detail['failure']}",
+                "the task stays abandoned; tasks that depend on it stay blocked",
+            ]
         case "run_finished":
             blocked = detail.get("blocked")
+            abandoned = [
+                f"{task} (reassigned to {replaced[task]})" if task in replaced else task
+                for task in _strings(detail.get("abandoned"))
+            ]
             details = [
                 f"succeeded: {_listing(detail.get('succeeded'))}",
-                f"abandoned: {_listing(detail.get('abandoned'))}",
+                f"abandoned: {', '.join(abandoned) or 'none'}",
             ]
             details.extend(
                 f"blocked: {task} (waits on abandoned {', '.join(_strings(on))})"
@@ -325,6 +393,12 @@ def _render_report(report: FinalReport) -> list[str]:
     if report.contributions:
         lines.append("  contributions:")
         lines.extend(f"    {c.task_id:<10}{c.used_for}" for c in report.contributions)
+    if report.reassignments:
+        lines.append("  reassignments:")
+    for r in report.reassignments:
+        outcome = f"replaced by {r.replacement_id}" if r.accepted else f"not replaced: {r.failure}"
+        lines.append(_wrap(f"    {r.abandoned_id:<10}{outcome}", "      "))
+        lines.append(_wrap(f"      after: {r.reason}", "        "))
     lines.append("  unresolved issues:" if report.unresolved else "  unresolved issues: none")
     for issue in report.unresolved:
         subject = f" [{issue.task_id}]" if issue.task_id else ""

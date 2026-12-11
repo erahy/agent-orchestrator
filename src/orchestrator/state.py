@@ -13,6 +13,7 @@ from orchestrator.schema import (
     JudgeVerdict,
     Plan,
     PlannerFailure,
+    Reassignment,
     ReviewFailure,
     TaskFailure,
     TaskStatus,
@@ -89,6 +90,8 @@ class OrchestratorState(TypedDict, total=False):
     verdicts: Annotated[dict[str, JudgeVerdict], merge_verdicts]
     """The judge's verdict on the latest reviewed attempt of each task."""
     review_failures: Annotated[list[ReviewFailure], operator.add]
+    reassignments: Annotated[list[Reassignment], operator.add]
+    """Every planner reassignment of an abandoned task, accepted or failed, in run order."""
     trace: Annotated[list[TraceEvent], operator.add]
     final_report: FinalReport | None
     """Written once by the synthesizer at the end of the run."""

@@ -17,12 +17,20 @@ One pass:
    sends one :class:`WorkerInput` per running task (see :func:`dispatch_payloads`). Every worker
    writes ``succeeded`` or ``failed``, so after a worker step no task is left ``running`` and the
    running set is exactly what this pass dispatched.
-3. **If nothing is ready, the run is over.** Tasks that depend on an abandoned task are reported
+3. **Reassignment.** When ``max_reassignments`` is above 0, every abandoned task without a
+   reassignment record is checked against its lineage's budget (replacements already made for
+   the originally planned task it descends from). If the budget is spent, the scheduler records
+   a failed :class:`Reassignment` (``reassignment_failed``). Otherwise it dispatches nothing in
+   this pass, so the graph routes to the ``reassign`` node (see :func:`awaits_reassignment`);
+   the next pass dispatches the replacement and everything else that is ready.
+4. **If nothing is ready, the run is over.** Tasks that depend on an abandoned task are reported
    as blocked, and accepted results whose review failed as unreviewed, in a ``run_finished``
    trace event.
 
-Every attempt raises a task's attempt count and no task gets more than ``max_attempts``, so the
-loop always terminates.
+Every attempt raises a task's attempt count and no task gets more than ``max_attempts``; every
+abandoned task gets at most one reassignment record and each lineage at most
+``max_reassignments`` replacements, so the number of tasks is bounded and the loop always
+terminates.
 """
 
 import logging
@@ -31,7 +39,22 @@ from typing import TypedDict
 from pydantic import JsonValue
 
 from orchestrator.planning.dependencies import ancestors, blocked_tasks, ready_tasks
-from orchestrator.schema import JudgeVerdict, Plan, TaskFailure, TaskStatus, TraceEvent, Verdict
+from orchestrator.planning.reassignment import (
+    abandon_reason,
+    awaiting_reassignment,
+    failed_event,
+    lineage_origin,
+    replacements_made,
+)
+from orchestrator.schema import (
+    JudgeVerdict,
+    Plan,
+    Reassignment,
+    TaskFailure,
+    TaskStatus,
+    TraceEvent,
+    Verdict,
+)
 from orchestrator.state import OrchestratorState
 from orchestrator.workers.worker import WorkerInput
 
@@ -42,16 +65,22 @@ logger = logging.getLogger(__name__)
 
 class SchedulerUpdate(TypedDict):
     task_status: dict[str, TaskStatus]
+    reassignments: list[Reassignment]
     trace: list[TraceEvent]
 
 
-def schedule(state: OrchestratorState, *, max_attempts: int) -> SchedulerUpdate:
-    """One scheduler pass; ``max_attempts`` is the first attempt plus the allowed retries."""
+def schedule(
+    state: OrchestratorState, *, max_attempts: int, max_reassignments: int = 0
+) -> SchedulerUpdate:
+    """One scheduler pass; ``max_attempts`` is the first attempt plus the allowed retries and
+    ``max_reassignments`` the replacements allowed per lineage (0: no reassignment)."""
     if max_attempts < 1:
         raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
+    if max_reassignments < 0:
+        raise ValueError(f"max_reassignments must not be negative, got {max_reassignments}")
     plan = state.get("plan")
     if plan is None:
-        return SchedulerUpdate(task_status={}, trace=[])
+        return SchedulerUpdate(task_status={}, reassignments=[], trace=[])
 
     statuses = dict(state.get("task_status", {}))
     updates: dict[str, TaskStatus] = {}
@@ -79,6 +108,31 @@ def schedule(state: OrchestratorState, *, max_attempts: int) -> SchedulerUpdate:
             )
         )
     statuses.update(updates)
+
+    records: list[Reassignment] = []
+    if max_reassignments > 0:
+        known = state.get("reassignments", [])
+        waiting: list[str] = []
+        for task_id in awaiting_reassignment(plan, statuses, known):
+            origin = lineage_origin(known, task_id)
+            made = replacements_made(known, origin)
+            if made < max_reassignments:
+                waiting.append(task_id)
+                continue
+            record = Reassignment(
+                abandoned_id=task_id,
+                origin_id=origin,
+                reason=abandon_reason(state, task_id),
+                failure=(
+                    f"reassignment budget spent: {made} of {max_reassignments} replacement(s) "
+                    f"already made for '{origin}'"
+                ),
+            )
+            records.append(record)
+            trace.append(failed_event(NODE_NAME, record))
+        if waiting:
+            logger.info("waiting for the planner to reassign %s", waiting)
+            return SchedulerUpdate(task_status=updates, reassignments=records, trace=trace)
 
     ready = ready_tasks(plan, statuses)
     for task_id in ready:
@@ -126,7 +180,21 @@ def schedule(state: OrchestratorState, *, max_attempts: int) -> SchedulerUpdate:
                 },
             )
         )
-    return SchedulerUpdate(task_status=updates, trace=trace)
+    return SchedulerUpdate(task_status=updates, reassignments=records, trace=trace)
+
+
+def awaits_reassignment(state: OrchestratorState) -> bool:
+    """Whether an abandoned task still has no reassignment record.
+
+    Read by the graph's router after a scheduler pass that dispatched nothing, and only when
+    reassignment is enabled: the scheduler records the tasks it will not reassign, so any task
+    left without a record is one it handed to the ``reassign`` node.
+    """
+    plan = state.get("plan")
+    if plan is None:
+        return False
+    statuses = state.get("task_status", {})
+    return bool(awaiting_reassignment(plan, statuses, state.get("reassignments", [])))
 
 
 def retry_cause(state: OrchestratorState, task_id: str) -> TaskFailure | JudgeVerdict | None:
@@ -229,15 +297,20 @@ def dispatch_payloads(state: OrchestratorState) -> list[WorkerInput]:
 
 
 class SchedulerNode:
-    """LangGraph node wrapping :func:`schedule` with the run's retry budget."""
+    """LangGraph node wrapping :func:`schedule` with the run's retry and reassignment budgets."""
 
-    def __init__(self, *, max_task_retries: int) -> None:
+    def __init__(self, *, max_task_retries: int, max_reassignments: int = 0) -> None:
         if max_task_retries < 0:
             raise ValueError(f"max_task_retries must not be negative, got {max_task_retries}")
+        if max_reassignments < 0:
+            raise ValueError(f"max_reassignments must not be negative, got {max_reassignments}")
         self.max_attempts = max_task_retries + 1
+        self.max_reassignments = max_reassignments
 
     def __call__(self, state: OrchestratorState) -> SchedulerUpdate:
-        return schedule(state, max_attempts=self.max_attempts)
+        return schedule(
+            state, max_attempts=self.max_attempts, max_reassignments=self.max_reassignments
+        )
 
 
 def _describe_cause(cause: TaskFailure | JudgeVerdict) -> dict[str, JsonValue]:

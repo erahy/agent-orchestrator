@@ -1,6 +1,7 @@
 from orchestrator.workers.scheduler import (
     SchedulerNode,
     SchedulerUpdate,
+    awaits_reassignment,
     dispatch_payloads,
     next_attempt,
     retry_cause,
@@ -26,6 +27,7 @@ __all__ = [
     "WorkerInput",
     "WorkerNode",
     "WorkerUpdate",
+    "awaits_reassignment",
     "dispatch_payloads",
     "next_attempt",
     "retry_cause",

@@ -12,6 +12,7 @@ def test_defaults() -> None:
     assert settings.max_graph_steps == 50
     assert settings.worker_timeout_seconds == 30.0
     assert settings.planner_max_attempts == 2
+    assert settings.max_reassignments == 1
     assert settings.model_provider == "scripted"
     assert settings.model_base_url == "http://localhost:11434/v1"
     assert settings.model_name is None
@@ -57,6 +58,8 @@ def test_reads_env_file(tmp_path: Path) -> None:
         ("ORCH_WORKER_TIMEOUT_SECONDS", "-5"),
         ("ORCH_WORKER_TIMEOUT_SECONDS", "3601"),
         ("ORCH_PLANNER_MAX_ATTEMPTS", "0"),
+        ("ORCH_MAX_REASSIGNMENTS", "-1"),
+        ("ORCH_MAX_REASSIGNMENTS", "6"),
         ("ORCH_MODEL_PROVIDER", "openai"),
         ("ORCH_MODEL_BASE_URL", "localhost:11434/v1"),
         ("ORCH_MODEL_BASE_URL", "ftp://example.test/v1"),

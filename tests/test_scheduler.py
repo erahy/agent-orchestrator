@@ -71,7 +71,7 @@ def state(
 
 
 def test_no_plan_schedules_nothing() -> None:
-    assert schedule_once(state(None)) == {"task_status": {}, "trace": []}
+    assert schedule_once(state(None)) == {"task_status": {}, "reassignments": [], "trace": []}
     assert dispatch_payloads(state(None)) == []
 
 

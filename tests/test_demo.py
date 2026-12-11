@@ -56,6 +56,15 @@ def test_trace_is_the_scripted_sequence_of_events(demo_state: OrchestratorState)
         ("worker", "attempt_succeeded", "figures"),
         ("judge", "result_accepted", "figures"),
         ("scheduler", "task_abandoned", "prices"),
+        ("reassign", "task_reassigned", "prices"),
+        ("scheduler", "task_dispatched", "quotes"),
+        ("worker", "attempt_started", "quotes"),
+        ("worker", "attempt_succeeded", "quotes"),
+        ("judge", "result_accepted", "quotes"),
+        ("scheduler", "task_dispatched", "compare"),
+        ("worker", "attempt_started", "compare"),
+        ("worker", "attempt_succeeded", "compare"),
+        ("judge", "result_accepted", "compare"),
         ("scheduler", "run_finished", None),
         ("synthesizer", "run_synthesized", None),
     ]
@@ -103,16 +112,21 @@ def test_final_statuses_results_and_verdicts(demo_state: OrchestratorState) -> N
     assert demo_state["task_status"] == {
         "sources": TaskStatus.SUCCEEDED,
         "prices": TaskStatus.ABANDONED,
+        "quotes": TaskStatus.SUCCEEDED,
         "figures": TaskStatus.SUCCEEDED,
-        "compare": TaskStatus.PENDING,
+        "compare": TaskStatus.SUCCEEDED,
     }
     assert {task_id: r.attempt for task_id, r in demo_state["results"].items()} == {
         "sources": 2,
         "figures": 3,
+        "quotes": 1,
+        "compare": 1,
     }
     assert {task_id: (v.attempt, v.decision) for task_id, v in demo_state["verdicts"].items()} == {
         "sources": (2, Verdict.ACCEPT),
         "figures": (3, Verdict.ACCEPT),
+        "quotes": (1, Verdict.ACCEPT),
+        "compare": (1, Verdict.ACCEPT),
     }
     [rejected] = [e for e in demo_state["trace"] if e.event == "result_rejected"]
     assert rejected.detail == {
@@ -129,21 +143,41 @@ def test_final_statuses_results_and_verdicts(demo_state: OrchestratorState) -> N
     assert demo_state["review_failures"] == []
 
 
+def test_prices_is_reassigned_and_compare_runs_on_the_replacement(
+    demo_state: OrchestratorState,
+) -> None:
+    plan = demo_state["plan"]
+    assert plan is not None
+    assert [task.id for task in plan.tasks] == ["sources", "prices", "quotes", "figures", "compare"]
+    assert plan.tasks[-1].depends_on == ("figures", "quotes")
+    [reassigned] = [e for e in demo_state["trace"] if e.event == "task_reassigned"]
+    assert reassigned.detail == {
+        "abandoned": "prices",
+        "replacement": "quotes",
+        "reason": "attempt 3 failed (timeout, TimeoutError): no response within 0.2s",
+        "origin": "prices",
+        "title": "Collect installer quotes",
+        "depends_on": [],
+        "repointed": ["compare"],
+    }
+    [compare_start] = [
+        e for e in demo_state["trace"] if e.event == "attempt_started" and e.task_id == "compare"
+    ]
+    assert compare_start.detail["upstream"] == ["quotes", "figures"]
+
+
 def test_final_report(demo_state: OrchestratorState) -> None:
     report = demo_state["final_report"]
     assert report is not None
-    assert report.outcome == "partial"
-    assert report.accepted == ("sources", "figures")
-    assert [c.task_id for c in report.contributions] == ["sources", "figures"]
-    assert [(i.kind, i.task_id, i.detail) for i in report.unresolved] == [
-        (
-            "abandoned",
-            "prices",
-            "attempt 3 failed (timeout, TimeoutError): no response within 0.2s",
-        ),
-        ("blocked", "compare", "not run: depends on abandoned prices"),
-        ("model_noted", None, "the figures were not checked against current installer prices"),
-    ]
+    assert report.outcome == "complete"
+    assert report.accepted == ("sources", "quotes", "figures", "compare")
+    assert [c.task_id for c in report.contributions] == ["sources", "figures", "quotes", "compare"]
+    assert report.unresolved == ()
+    [reassignment] = report.reassignments
+    assert (reassignment.abandoned_id, reassignment.replacement_id) == ("prices", "quotes")
+    assert reassignment.reason == (
+        "attempt 3 failed (timeout, TimeoutError): no response within 0.2s"
+    )
 
 
 def test_timeline_states_the_key_facts(demo_state: OrchestratorState) -> None:
@@ -166,17 +200,27 @@ def test_timeline_states_the_key_facts(demo_state: OrchestratorState) -> None:
         "figures attempt 3 started with the judge's feedback",
         "figures attempt 3: verdict accept",
         "prices: ABANDONED, retry budget exhausted after 3 attempt(s)  [failed -> abandoned]",
-        "blocked: compare (waits on abandoned prices)",
-        "outcome:  partial",
-        "accepted: sources, figures",
-        "abandoned [prices]: attempt 3 failed (timeout, TimeoutError): no response within 0.2s",
-        "blocked [compare]: not run: depends on abandoned prices",
+        "reassign    prices: REASSIGNED to new task quotes  [quotes: pending]",
+        "because: attempt 3 failed (timeout, TimeoutError): no response within 0.2s",
+        "new task: Collect installer quotes (depends on none)",
+        "re-pointed to quotes: compare",
+        "dispatch quotes attempt 1  [pending -> running]",
+        "quotes attempt 1: verdict accept",
+        "dispatch compare attempt 1  [pending -> running]",
+        "compare attempt 1: verdict accept",
+        "abandoned: prices (reassigned to quotes)",
+        "outcome:  complete",
+        "accepted: sources, quotes, figures, compare",
+        "reassignments:",
+        "prices    replaced by quotes",
+        "unresolved issues: none",
     ]
     positions = [timeline.find(fact) for fact in expected]
     missing = [fact for fact, position in zip(expected, positions, strict=True) if position < 0]
     assert missing == []
     assert positions == sorted(positions), "facts must appear in timeline order"
     assert "elapsed" not in timeline
+    assert "blocked" not in timeline
     assert all(len(line) <= 100 for line in timeline.splitlines())
 
 
@@ -187,8 +231,10 @@ def test_two_runs_render_the_same_timeline(demo_state: OrchestratorState) -> Non
 def test_settings_ignore_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ORCH_MAX_TASK_RETRIES", "0")
     monkeypatch.setenv("ORCH_WORKER_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("ORCH_MAX_REASSIGNMENTS", "0")
     settings = demo_settings()
     assert settings.max_task_retries == 2
+    assert settings.max_reassignments == 1
     assert settings.worker_timeout_seconds == 0.2
 
 

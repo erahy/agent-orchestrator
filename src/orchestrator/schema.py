@@ -191,6 +191,35 @@ class TraceEvent(_Model):
     timestamp: datetime = Field(default_factory=utc_now)
 
 
+class Reassignment(_Model):
+    """What happened when the planner was asked to replace one abandoned task.
+
+    Written by the orchestrator, never by a model: the planner's model only returns the
+    replacement :class:`Task`. Exactly one of ``replacement_id`` and ``failure`` is set.
+    """
+
+    abandoned_id: TaskId
+    origin_id: TaskId = Field(
+        description="The originally planned task this line of replacements started from."
+    )
+    reason: NonEmptyStr = Field(description="Why the abandoned task was given up.")
+    replacement_id: TaskId | None = None
+    failure: NonEmptyStr | None = Field(
+        default=None, description="Why no replacement was accepted."
+    )
+    timestamp: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def _exactly_one_outcome(self) -> Self:
+        if (self.replacement_id is None) == (self.failure is None):
+            raise ValueError("set exactly one of replacement_id and failure")
+        return self
+
+    @property
+    def accepted(self) -> bool:
+        return self.replacement_id is not None
+
+
 class Contribution(_Model):
     """How one accepted task's result was used in the final answer."""
 
@@ -244,7 +273,8 @@ class UnresolvedIssue(_Model):
 
 class RunOutcome(StrEnum):
     COMPLETE = "complete"
-    """Every task's result was accepted and the synthesis succeeded."""
+    """Every task's result (or its accepted replacement's) was accepted and the synthesis
+    succeeded."""
     PARTIAL = "partial"
     """Some results were accepted, but tasks or the synthesis are unresolved."""
     FAILED = "failed"
@@ -260,3 +290,6 @@ class FinalReport(_Model):
     accepted: tuple[TaskId, ...] = ()
     contributions: tuple[Contribution, ...] = ()
     unresolved: tuple[UnresolvedIssue, ...] = ()
+    reassignments: tuple[Reassignment, ...] = Field(
+        default=(), description="Every planner reassignment of an abandoned task, in run order."
+    )

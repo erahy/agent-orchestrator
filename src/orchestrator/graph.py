@@ -2,14 +2,16 @@
 
 ```
 START -> planner -> scheduler --(Send, one per ready task)--> worker --> judge --+
-                        ^                                                       |
-                        +-------------------------------------------------------+
+                     ^  ^                                                       |
+                     |  +-------------------------------------------------------+
+                     +-- reassign <--(an abandoned task awaits reassignment)-- scheduler
                     scheduler --(nothing ready)--> synthesizer --> END
 ```
 
 The judge reviews each new result; the scheduler applies the retry budget to failed attempts and
-rejected results; the synthesizer combines the accepted results into a ``FinalReport``. Planner
-reassignment is not implemented. Only this module and :mod:`orchestrator.state` import LangGraph.
+rejected results and decides whether an abandoned task is handed to the planner for one
+replacement (``reassign``); the synthesizer combines the accepted results into a
+``FinalReport``. Only this module and :mod:`orchestrator.state` import LangGraph.
 """
 
 from langchain_core.runnables import RunnableConfig
@@ -22,12 +24,14 @@ from orchestrator.judge.judge import NODE_NAME as JUDGE_NODE
 from orchestrator.judge.judge import JudgeNode
 from orchestrator.planning.planner import NODE_NAME as PLANNER_NODE
 from orchestrator.planning.planner import PlannerNode
+from orchestrator.planning.reassignment import NODE_NAME as REASSIGN_NODE
+from orchestrator.planning.reassignment import ReassignNode
 from orchestrator.providers.base import StructuredModel
 from orchestrator.state import OrchestratorState
 from orchestrator.synthesis.synthesizer import NODE_NAME as SYNTHESIZER_NODE
 from orchestrator.synthesis.synthesizer import SynthesizerNode
 from orchestrator.workers.scheduler import NODE_NAME as SCHEDULER_NODE
-from orchestrator.workers.scheduler import SchedulerNode, dispatch_payloads
+from orchestrator.workers.scheduler import SchedulerNode, awaits_reassignment, dispatch_payloads
 from orchestrator.workers.worker import NODE_NAME as WORKER_NODE
 from orchestrator.workers.worker import WorkerInput, WorkerNode
 
@@ -46,7 +50,9 @@ def build_graph(
 ) -> OrchestratorGraph:
     """Compile the orchestration graph.
 
-    ``worker_model``, ``judge_model`` and ``synthesizer_model`` default to ``planner_model``. With a
+    ``planner_model`` also writes replacement tasks in the ``reassign`` node (when
+    ``settings.max_reassignments`` is above 0). ``worker_model``, ``judge_model`` and
+    ``synthesizer_model`` default to ``planner_model``. With a
     :class:`ScriptedModel`, pass separate keyed worker and judge models
     (``ScriptedModel.keyed(..., key=task_script_key)``) so concurrent calls replay
     deterministically.
@@ -56,7 +62,14 @@ def build_graph(
         PLANNER_NODE,
         PlannerNode(planner_model, max_attempts=settings.planner_max_attempts),
     )
-    builder.add_node(SCHEDULER_NODE, SchedulerNode(max_task_retries=settings.max_task_retries))
+    builder.add_node(
+        SCHEDULER_NODE,
+        SchedulerNode(
+            max_task_retries=settings.max_task_retries,
+            max_reassignments=settings.max_reassignments,
+        ),
+    )
+    builder.add_node(REASSIGN_NODE, ReassignNode(planner_model))
     builder.add_node(
         WORKER_NODE,
         WorkerNode(
@@ -81,21 +94,32 @@ def build_graph(
     )
     builder.add_edge(START, PLANNER_NODE)
     builder.add_edge(PLANNER_NODE, SCHEDULER_NODE)
+    reassignment_enabled = settings.max_reassignments > 0
+
+    def route(state: OrchestratorState) -> list[Send] | str:
+        return route_ready_tasks(state, reassignment_enabled=reassignment_enabled)
+
     builder.add_conditional_edges(
-        SCHEDULER_NODE, route_ready_tasks, [WORKER_NODE, SYNTHESIZER_NODE]
+        SCHEDULER_NODE, route, [WORKER_NODE, REASSIGN_NODE, SYNTHESIZER_NODE]
     )
+    builder.add_edge(REASSIGN_NODE, SCHEDULER_NODE)
     builder.add_edge(WORKER_NODE, JUDGE_NODE)
     builder.add_edge(JUDGE_NODE, SCHEDULER_NODE)
     builder.add_edge(SYNTHESIZER_NODE, END)
     return builder.compile()
 
 
-def route_ready_tasks(state: OrchestratorState) -> list[Send] | str:
-    """Fan out one worker per task the scheduler just dispatched, or go to the synthesizer."""
+def route_ready_tasks(
+    state: OrchestratorState, *, reassignment_enabled: bool = False
+) -> list[Send] | str:
+    """Fan out one worker per task the scheduler just dispatched; else go to ``reassign`` when an
+    abandoned task awaits a replacement; else to the synthesizer."""
     payloads = dispatch_payloads(state)
-    if not payloads:
-        return SYNTHESIZER_NODE
-    return [Send(WORKER_NODE, payload) for payload in payloads]
+    if payloads:
+        return [Send(WORKER_NODE, payload) for payload in payloads]
+    if reassignment_enabled and awaits_reassignment(state):
+        return REASSIGN_NODE
+    return SYNTHESIZER_NODE
 
 
 def run_config(settings: OrchestratorSettings) -> RunnableConfig:
