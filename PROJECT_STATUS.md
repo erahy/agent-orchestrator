@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-10 (session 6)
+Last updated: 2026-12-11 (session 7)
 
 ## Objective
 
@@ -24,11 +24,15 @@ src/orchestrator/
   demo.py          python -m orchestrator.demo: scripted four-task failure run, run_demo(),
                    render_timeline(state) (plain text from the trace + FinalReport)
   graph.py         build_graph(): START -> planner -> scheduler -(Send per ready task)-> worker
-                   -> judge -> scheduler ... -> synthesizer -> END; run_config() sets
+                   -> judge -> scheduler ... -> synthesizer -> END; scheduler -> reassign
+                   -> scheduler when an abandoned task awaits a replacement; run_config() sets
                    recursion_limit
   planning/
     dependencies.py  validate_plan, topological layers, ready set, blocked-by-abandoned
     planner.py       planner node: generate -> schema + dependency validation -> bounded re-ask
+    reassignment.py  reassign node: one replacement Task per abandoned task from the planner
+                     model (objective, plan, failure history), validated, inserted after the
+                     abandoned task, dependants re-pointed; per-lineage budget helpers
   workers/
     worker.py        worker node: one attempt of one task under asyncio.timeout; exceptions,
                      timeouts and invalid output become TaskFailure entries (never raised)
@@ -68,18 +72,17 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 6 | Structured outputs | Done (planner Plan, worker WorkerOutput, judge JudgeOutput; ids stamped by the orchestrator) |
 | 7 | Judge node | Done (concurrent reviews, per-review timeout, review failures kept as data) |
 | 8 | Conditional graph routing | Done (accept / revise / retry / abandon in the scheduler; scheduler -> synthesizer when nothing is ready) |
-| 9 | Retry and recovery mechanisms | Partial (planner re-ask; bounded task retries for failures and rejections; no planner reassignment) |
-| 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon, blocked) |
+| 9 | Retry and recovery mechanisms | Done (planner re-ask; bounded task retries for failures and rejections; planner reassignment of abandoned tasks bounded per lineage, ADR 0006) |
+| 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon -> reassign -> recovered dependant) |
 | 11 | Execution tracing | Partial (TraceEvent list in state with retry causes; no export) |
 | 12 | Graph visualization | Not started (Mermaid render confirmed possible) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report) |
-| 14 | Documentation and deployment | Partial (README, ADRs 0001-0005; no Docker) |
+| 14 | Documentation and deployment | Partial (README, ADRs 0001-0006; no Docker) |
 | – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP only, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
 
 Delivery schedule position: Week 2 (Core functionality, Dec 10–16). Ahead of plan: judge, retries
-and the synthesizer were scheduled for Weeks 2–4. Still missing for the Definition of done: planner
-reassignment, trace export, graph visualization, a verified live provider run, Docker.
+and the synthesizer were scheduled for Weeks 2–4. Still missing for the Definition of done: trace export, graph visualization, a verified live provider run, Docker.
 
 ## Completed tasks
 
@@ -115,16 +118,25 @@ reassignment, trace export, graph visualization, a verified live provider run, D
   including a planner re-ask and a full graph run through the provider, README "Using a real
   model", ADR 0005.
 
+- 2026-12-11: planner reassignment: `reassign` node (scheduler still decides once per superstep and
+  routes to it when an abandoned task has no reassignment record), `ORCH_MAX_REASSIGNMENTS`
+  (default 1, 0-5, 0 disables) counted per lineage, validation (new id, no dependency on an
+  abandoned task, `find_plan_issues` on the new plan), dependants' `depends_on` / `context_keys`
+  re-pointed, `task_reassigned` / `reassignment_failed` trace events, `FinalReport.reassignments`;
+  an abandoned task with an accepted replacement is no longer an unresolved issue. Demo: `prices`
+  is reassigned to `quotes`, `compare` now runs, outcome `complete`. 24 new tests, ADR 0006.
+
 ## Remaining tasks
 
-- Reassignment of abandoned tasks through the planner.
 - Trace export, graph visualization.
 - A live run against Ollama (or any OpenAI-compatible server) once one is available here.
 - Structured logging, end-to-end tests, Docker.
 
 ## Known bugs and limitations
 
-- Abandonment is final: there is no planner reassignment yet.
+- An unusable replacement from the planner is not re-asked (recorded as `reassignment_failed`);
+  the `reassign` planner call has no timeout of its own. Each reassignment costs 2 extra graph
+  steps. ADRs 0002/0003 still describe abandonment as final (kept as historical records).
 - A failed review fails open (result kept, flagged `unreviewed`); the judge is not re-asked.
   Unreviewed results are not used by the synthesizer; they are listed as unresolved.
 - A failed synthesis is not re-asked; the report then has no summary (outcome `partial`).
@@ -150,6 +162,10 @@ reassignment, trace export, graph visualization, a verified live provider run, D
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-11: `pytest` 252 passed; `ruff check`, `ruff format --check`, `mypy src` (strict, 22
+source files) clean; `python -m orchestrator.demo` exits 0 (outcome complete, one reassignment).
+No live provider run (none available).
 
 2026-12-10: `pytest` 228 passed; `ruff check`, `ruff format --check`, `mypy src` (strict, 21
 source files) clean; `python -m orchestrator.demo` exits 0. No live provider run (none available).
@@ -187,20 +203,23 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 - ADR 0005: one OpenAI-compatible HTTP provider (Ollama is the real-run target); schema in the
   system prompt plus a configurable `response_format`, no automatic format fallback; the provider
   never re-asks (nodes own re-asks and retries); only transport-level failures are retried.
+- ADR 0006: a dedicated `reassign` node (the scheduler decides, the node calls the planner model);
+  no dispatch in the pass that routes to it, so the judge always reviews before the next decision;
+  no re-ask of an unusable replacement; budget per lineage, at most one record per abandoned task.
 - langchain-core is declared as a direct dependency because `graph.py` imports `RunnableConfig`.
 
 ## Recommended next tasks
 
-1. Planner reassignment of abandoned tasks (bounded), recorded in the trace and the report; extend
-   the demo so `prices` is reassigned.
-2. Trace export (JSON) and a Mermaid graph rendering.
-3. A live run with Ollama once it is installed with a model pulled (CLI entry point taking an
-   objective and `ORCH_MODEL_*` settings).
+1. Trace export (JSON file per run) and a Mermaid rendering of the compiled graph, linked from the
+   README.
+2. A CLI entry point (`python -m orchestrator run "<objective>"`) for a live run with Ollama once it
+   is installed with a model pulled, with timeouts suited to a local CPU model.
+3. Structured (JSON) logging with run id / node / task id fields.
 
 ## Exact next step
 
-Add planner reassignment: when the scheduler abandons a task, ask the planner (bounded by a new
-`ORCH_MAX_REASSIGNMENTS`, default 1) for a replacement task for the same objective slice, given the
-failure history; insert it into the plan with the abandoned task's dependants re-pointed to it,
-record `task_reassigned` in the trace and list the reassignment in the FinalReport. Extend the
-failure demo so `prices` is reassigned and succeeds, and cover the loop bound with tests.
+Add `orchestrator/tracing/export.py`: write the run's trace events, plan, task statuses, failures,
+verdicts, reassignments and FinalReport to one versioned `run.json` (pydantic model, round-trip
+tested), add `--trace-out` to the demo, and add `render_mermaid(graph)` using LangGraph's
+`get_graph().draw_mermaid()` with a committed `docs/graph.md` regenerated by a test that fails when
+the graph changes without the doc.
