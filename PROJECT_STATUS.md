@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-11 (session 7)
+Last updated: 2026-12-14 (session 8)
 
 ## Objective
 
@@ -54,6 +54,11 @@ src/orchestrator/
                    OpenAI, vLLM); schema in the system prompt + response_format; bounded
                    backoff retries on 429/5xx/transport errors; typed provider errors
     factory.py     build_model(settings) for the openai_compatible provider
+  tracing/
+    export.py      RunTrace (schema_version 1, mirrors OrchestratorState), build / dump / write /
+                   load_run_trace, typed errors for malformed files and unknown versions
+    graph_doc.py   render_mermaid(graph); python -m orchestrator.tracing.graph_doc rewrites the
+                   mermaid block in docs/graph.md
 ```
 
 State reducers (ADR 0001, 0003): `results` and `verdicts` merged by task id, highest attempt
@@ -74,15 +79,15 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 8 | Conditional graph routing | Done (accept / revise / retry / abandon in the scheduler; scheduler -> synthesizer when nothing is ready) |
 | 9 | Retry and recovery mechanisms | Done (planner re-ask; bounded task retries for failures and rejections; planner reassignment of abandoned tasks bounded per lineage, ADR 0006) |
 | 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon -> reassign -> recovered dependant) |
-| 11 | Execution tracing | Partial (TraceEvent list in state with retry causes; no export) |
-| 12 | Graph visualization | Not started (Mermaid render confirmed possible) |
+| 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`; no structured logs) |
+| 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report) |
-| 14 | Documentation and deployment | Partial (README, ADRs 0001-0006; no Docker) |
+| 14 | Documentation and deployment | Partial (README, ADRs 0001-0007, graph doc; no Docker) |
 | – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP only, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
 
 Delivery schedule position: Week 2 (Core functionality, Dec 10–16). Ahead of plan: judge, retries
-and the synthesizer were scheduled for Weeks 2–4. Still missing for the Definition of done: trace export, graph visualization, a verified live provider run, Docker.
+and the synthesizer were scheduled for Weeks 2–4. Still missing for the Definition of done: a run entry point for a real objective, a verified live provider run, structured logging, Docker.
 
 ## Completed tasks
 
@@ -126,13 +131,29 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   an abandoned task with an accepted replacement is no longer an unresolved issue. Demo: `prices`
   is reassigned to `quotes`, `compare` now runs, outcome `complete`. 24 new tests, ADR 0006.
 
+- 2026-12-14: run trace export (`orchestrator.tracing.export`: `RunTrace` mirroring the state, a
+  test that fails when a state key is missing from it, sorted-key UTF-8 JSON with LF endings,
+  version checked before any other validation, no paths / settings / environment in the file),
+  `python -m orchestrator.demo --trace-out PATH`, `render_mermaid` and `docs/graph.md` (generated
+  mermaid block plus hand-written node and edge notes, sync test tolerant of CRLF checkouts),
+  README "Run trace" section, 52 new tests, ADR 0007.
+
 ## Remaining tasks
 
-- Trace export, graph visualization.
+- A CLI entry point that runs a real objective (and can write a run trace).
 - A live run against Ollama (or any OpenAI-compatible server) once one is available here.
 - Structured logging, end-to-end tests, Docker.
 
 ## Known bugs and limitations
+
+- Run trace: events are exported in state order (parallel workers' events are grouped per worker,
+  not sorted by timestamp); `results` and `verdicts` hold the latest attempt only (earlier ones are
+  in `trace` and `task_failures`); failure messages are verbatim exception text, so with a real
+  provider they could name an endpoint; a run that raises (`GraphRecursionError`) exports nothing;
+  the loader validates fields but not reducer invariants. No migration code: any layout change
+  bumps `schema_version`.
+- `docs/graph.md` shows the `Send` fan-out as one dotted edge to a single `worker` node; a
+  LangGraph upgrade that changes Mermaid output fails the sync test until the doc is regenerated.
 
 - An unusable replacement from the planner is not re-asked (recorded as `reassignment_failed`);
   the `reassign` planner call has no timeout of its own. Each reassignment costs 2 extra graph
@@ -162,6 +183,11 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-14: `pytest` 304 passed; `ruff check`, `ruff format --check`, `mypy src` (strict, 25
+source files) clean; `python -m orchestrator.demo` exits 0 with and without `--trace-out`;
+`python -m orchestrator.tracing.graph_doc` reports the doc up to date. No live provider run (no
+model server or key on this PC).
 
 2026-12-11: `pytest` 252 passed; `ruff check`, `ruff format --check`, `mypy src` (strict, 22
 source files) clean; `python -m orchestrator.demo` exits 0 (outcome complete, one reassignment).
@@ -206,20 +232,25 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 - ADR 0006: a dedicated `reassign` node (the scheduler decides, the node calls the planner model);
   no dispatch in the pass that routes to it, so the judge always reviews before the next decision;
   no re-ask of an unusable replacement; budget per lineage, at most one record per abandoned task.
+- ADR 0007: `RunTrace` mirrors the state and reuses the schema models; one integer schema version,
+  no migrations; the trace flag belongs to the demo, not to `ORCH_*` settings; the graph diagram is
+  generated and a test compares it with the committed doc instead of rewriting it.
 - langchain-core is declared as a direct dependency because `graph.py` imports `RunnableConfig`.
 
 ## Recommended next tasks
 
-1. Trace export (JSON file per run) and a Mermaid rendering of the compiled graph, linked from the
-   README.
-2. A CLI entry point (`python -m orchestrator run "<objective>"`) for a live run with Ollama once it
-   is installed with a model pulled, with timeouts suited to a local CPU model.
-3. Structured (JSON) logging with run id / node / task id fields.
+1. A CLI entry point (`python -m orchestrator run "<objective>" [--trace-out PATH]`) using
+   `build_model(settings)`, with a clear exit code and message when no model server is reachable,
+   tested over a mocked transport.
+2. Structured (JSON) logging with run id / node / task id fields.
+3. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
+   suited to a local CPU model.
 
 ## Exact next step
 
-Add `orchestrator/tracing/export.py`: write the run's trace events, plan, task statuses, failures,
-verdicts, reassignments and FinalReport to one versioned `run.json` (pydantic model, round-trip
-tested), add `--trace-out` to the demo, and add `render_mermaid(graph)` using LangGraph's
-`get_graph().draw_mermaid()` with a committed `docs/graph.md` regenerated by a test that fails when
-the graph changes without the doc.
+Add `orchestrator/cli.py` and `__main__.py`: `python -m orchestrator run "<objective>"` builds the
+model from `ORCH_MODEL_*`, checks the server is reachable before the run (exit 2 with a one-line
+message when it is not, as browser-agent's demo does), runs the graph, prints the timeline (move
+`render_timeline` out of `demo.py` into a shared module) and the FinalReport, and writes a run trace
+with `--trace-out`. Cover it with `httpx.MockTransport` tests, including a provider failure mid-run
+that still ends with a report or a clean error instead of a traceback.

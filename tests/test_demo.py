@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.demo import demo_settings, ordered_trace, render_timeline, run_demo
-from orchestrator.schema import FailureKind, TaskStatus, Verdict
+from orchestrator.demo import demo_settings, main, ordered_trace, render_timeline, run_demo
+from orchestrator.schema import FailureKind, RunOutcome, TaskStatus, Verdict
 from orchestrator.state import OrchestratorState
+from orchestrator.tracing import RunTrace, load_run_trace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -250,3 +251,205 @@ def test_module_runs_as_a_script(demo_state: OrchestratorState) -> None:
     assert completed.returncode == 0, completed.stderr
     assert completed.stderr == ""
     assert completed.stdout.rstrip("\n") == render_timeline(demo_state)
+
+
+@pytest.fixture(scope="module")
+def demo_run_trace(tmp_path_factory: pytest.TempPathFactory) -> RunTrace:
+    """The run.json of one ``--trace-out`` demo run, loaded back."""
+    path = tmp_path_factory.mktemp("demo") / "run.json"
+    assert main(["--trace-out", str(path)]) == 0
+    return load_run_trace(path)
+
+
+def test_main_without_trace_out_prints_the_timeline_and_writes_nothing(
+    demo_state: OrchestratorState,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    assert main([]) == 0
+
+    assert capsys.readouterr().out == render_timeline(demo_state) + "\n"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_main_with_trace_out_prints_the_same_timeline_and_names_the_file(
+    demo_state: OrchestratorState, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "traces" / "run.json"
+
+    assert main(["--trace-out", str(path)]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == f"{render_timeline(demo_state)}\n\nRun trace written to {path}\n"
+    assert captured.err == ""
+    assert load_run_trace(path).schema_version == 1
+
+
+def test_demo_trace_file_has_the_scripted_events_in_order(demo_run_trace: RunTrace) -> None:
+    def events(task_id: str) -> list[tuple[str, object]]:
+        return [
+            (e.event, e.detail.get("attempt", e.detail.get("next_attempt")))
+            for e in demo_run_trace.trace
+            if e.task_id == task_id and e.event != "attempt_started"
+        ]
+
+    assert events("sources") == [
+        ("task_dispatched", 1),
+        ("attempt_failed", 1),
+        ("task_retry_scheduled", 2),
+        ("task_dispatched", 2),
+        ("attempt_succeeded", 2),
+        ("result_accepted", 2),
+    ]
+    assert events("prices") == [
+        ("task_dispatched", 1),
+        ("attempt_failed", 1),
+        ("task_retry_scheduled", 2),
+        ("task_dispatched", 2),
+        ("attempt_failed", 2),
+        ("task_retry_scheduled", 3),
+        ("task_dispatched", 3),
+        ("attempt_failed", 3),
+        ("task_abandoned", None),
+        ("task_reassigned", None),
+    ]
+    assert events("figures") == [
+        ("task_dispatched", 1),
+        ("attempt_failed", 1),
+        ("task_retry_scheduled", 2),
+        ("task_dispatched", 2),
+        ("attempt_succeeded", 2),
+        ("result_rejected", 2),
+        ("task_retry_scheduled", 3),
+        ("task_dispatched", 3),
+        ("attempt_succeeded", 3),
+        ("result_accepted", 3),
+    ]
+    for task_id in ("quotes", "compare"):
+        assert events(task_id) == [
+            ("task_dispatched", 1),
+            ("attempt_succeeded", 1),
+            ("result_accepted", 1),
+        ]
+    assert [(e.node, e.event) for e in demo_run_trace.trace[:2]] == [
+        ("planner", "planning_started"),
+        ("planner", "plan_accepted"),
+    ]
+    assert [(e.node, e.event) for e in demo_run_trace.trace[-2:]] == [
+        ("scheduler", "run_finished"),
+        ("synthesizer", "run_synthesized"),
+    ]
+    assert len(demo_run_trace.trace) == 46
+
+
+def test_demo_trace_file_records_the_failure_the_timeouts_and_the_invalid_output(
+    demo_run_trace: RunTrace,
+) -> None:
+    failures = sorted(
+        (f.task_id, f.attempt, f.kind, f.error_type) for f in demo_run_trace.task_failures
+    )
+    assert failures == [
+        ("figures", 1, FailureKind.INVALID_OUTPUT, "InvalidModelOutputError"),
+        ("prices", 1, FailureKind.TIMEOUT, "TimeoutError"),
+        ("prices", 2, FailureKind.TIMEOUT, "TimeoutError"),
+        ("prices", 3, FailureKind.TIMEOUT, "TimeoutError"),
+        ("sources", 1, FailureKind.EXCEPTION, "ConnectionError"),
+    ]
+    failed_events = {
+        (e.task_id, e.detail["attempt"], e.detail["kind"], e.detail["message"])
+        for e in demo_run_trace.trace
+        if e.event == "attempt_failed"
+    }
+    assert failed_events == {
+        (f.task_id, f.attempt, f.kind.value, f.message) for f in demo_run_trace.task_failures
+    }
+    assert ("prices", 3, "timeout", "no response within 0.2s") in failed_events
+    assert ("sources", 1, "exception", "search service reset the connection") in failed_events
+
+
+def test_demo_trace_file_records_the_reassignment(demo_run_trace: RunTrace) -> None:
+    [reassignment] = demo_run_trace.reassignments
+    assert (reassignment.abandoned_id, reassignment.origin_id, reassignment.replacement_id) == (
+        "prices",
+        "prices",
+        "quotes",
+    )
+    assert reassignment.failure is None
+    [event] = [e for e in demo_run_trace.trace if e.event == "task_reassigned"]
+    assert (event.node, event.task_id) == ("reassign", "prices")
+    assert event.detail["replacement"] == "quotes"
+    assert event.detail["repointed"] == ["compare"]
+    assert demo_run_trace.plan is not None
+    assert [t.id for t in demo_run_trace.plan.tasks] == [
+        "sources",
+        "prices",
+        "quotes",
+        "figures",
+        "compare",
+    ]
+    assert demo_run_trace.plan.tasks[-1].depends_on == ("figures", "quotes")
+    assert demo_run_trace.task_status == {
+        "sources": TaskStatus.SUCCEEDED,
+        "prices": TaskStatus.ABANDONED,
+        "quotes": TaskStatus.SUCCEEDED,
+        "figures": TaskStatus.SUCCEEDED,
+        "compare": TaskStatus.SUCCEEDED,
+    }
+
+
+def test_demo_trace_file_records_the_verdicts(demo_run_trace: RunTrace) -> None:
+    latest = {task_id: (v.attempt, v.decision) for task_id, v in demo_run_trace.verdicts.items()}
+    assert latest == {
+        "sources": (2, Verdict.ACCEPT),
+        "figures": (3, Verdict.ACCEPT),
+        "quotes": (1, Verdict.ACCEPT),
+        "compare": (1, Verdict.ACCEPT),
+    }
+    assert "prices" not in demo_run_trace.results
+    [rejected] = [e for e in demo_run_trace.trace if e.event == "result_rejected"]
+    assert (rejected.node, rejected.task_id) == ("judge", "figures")
+    assert rejected.detail == {
+        "attempt": 2,
+        "decision": "revise",
+        "reasons": ["state units for every figure", "cite the page each figure comes from"],
+    }
+    assert demo_run_trace.review_failures == ()
+
+
+def test_demo_trace_file_records_the_final_report(demo_run_trace: RunTrace) -> None:
+    report = demo_run_trace.final_report
+    assert report is not None
+    assert report.outcome is RunOutcome.COMPLETE
+    assert report.accepted == ("sources", "quotes", "figures", "compare")
+    assert report.unresolved == ()
+    assert report.reassignments == demo_run_trace.reassignments
+    assert report.summary is not None
+    assert report.summary.startswith("Two 2026 reports put the average installed")
+    assert demo_run_trace.trace[-1].detail["outcome"] == "complete"
+    assert {task_id: r.attempt for task_id, r in demo_run_trace.results.items()} == {
+        "sources": 2,
+        "figures": 3,
+        "quotes": 1,
+        "compare": 1,
+    }
+
+
+def test_module_writes_the_trace_file_as_a_script(tmp_path: Path) -> None:
+    completed = subprocess.run(
+        [sys.executable, "-m", "orchestrator.demo", "--trace-out", "run.json"],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        timeout=60,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stderr == ""
+    assert completed.stdout.endswith("Run trace written to run.json\n")
+    loaded = load_run_trace(tmp_path / "run.json")
+    assert loaded.final_report is not None
+    assert loaded.final_report.outcome is RunOutcome.COMPLETE
+    assert str(tmp_path) not in (tmp_path / "run.json").read_text(encoding="utf-8")

@@ -13,14 +13,18 @@ over the network. The four-task plan is scripted so that, in one run:
   accepted.
 
 :func:`run_demo` returns the final graph state, :func:`render_timeline` turns its trace and final
-report into plain text, and :func:`main` prints that text.
+report into plain text, and :func:`main` prints that text. ``--trace-out PATH`` also writes the
+run to ``PATH`` as JSON (:mod:`orchestrator.tracing.export`).
 """
 
+import argparse
 import asyncio
 import json
 import logging
 import sys
 import textwrap
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Final, cast
 
 from pydantic import JsonValue
@@ -30,6 +34,7 @@ from orchestrator.graph import build_graph, run_config
 from orchestrator.providers import Delayed, ScriptedModel, ScriptedResponse
 from orchestrator.schema import FailureKind, FinalReport, TaskStatus, TraceEvent
 from orchestrator.state import OrchestratorState
+from orchestrator.tracing.export import write_run_trace
 from orchestrator.workers import task_script_key
 from orchestrator.workers.worker import NODE_NAME as WORKER_NODE
 
@@ -269,12 +274,32 @@ def render_timeline(state: OrchestratorState) -> str:
     return "\n".join(lines)
 
 
-def main() -> int:
-    """Run the demo and print its timeline; exit code 0 when the run produced a final report."""
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the demo and print its timeline; exit code 0 when the run produced a final report.
+
+    ``argv`` defaults to the command line. With ``--trace-out PATH`` the run is also written to
+    ``PATH`` as a run trace and one more line names the file.
+    """
+    parser = argparse.ArgumentParser(
+        prog="python -m orchestrator.demo",
+        description="Run the deterministic failure demo and print its timeline.",
+    )
+    parser.add_argument(
+        "--trace-out",
+        type=Path,
+        metavar="PATH",
+        help="also write the run (plan, statuses, results, failures, verdicts, trace events, "
+        "final report) to PATH as JSON",
+    )
+    trace_out: Path | None = parser.parse_args(argv).trace_out
     # The timeline already shows every failure; keep the nodes' warnings off stderr.
     logging.getLogger("orchestrator").addHandler(logging.NullHandler())
     state = asyncio.run(run_demo())
     print(render_timeline(state))
+    if trace_out is not None:
+        write_run_trace(state, trace_out)
+        print()
+        print(f"Run trace written to {trace_out}")
     return 0 if state.get("final_report") is not None else 1
 
 

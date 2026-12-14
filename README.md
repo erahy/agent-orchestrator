@@ -84,7 +84,14 @@ yet. Everything marked *planned* below is not implemented.
   run with a recursion limit taken from settings. Dependents of an abandoned task that is not
   replaced are never dispatched; the `run_finished` trace event and the final report list them
   as blocked.
-  See [ADR 0002](docs/adr/0002-worker-execution.md).
+  See [ADR 0002](docs/adr/0002-worker-execution.md) and the generated diagram with an
+  explanation of every node and edge in [docs/graph.md](docs/graph.md).
+- **Run trace and graph diagram** (`orchestrator.tracing`): `write_run_trace(state, path)` writes
+  everything a finished run left in the state to one versioned JSON file and `load_run_trace(path)`
+  reads it back as a `RunTrace` (see [Run trace](#run-trace)); `render_mermaid(graph)` returns the
+  Mermaid source of the compiled graph, which a test keeps identical to the diagram in
+  [docs/graph.md](docs/graph.md). See
+  [ADR 0007](docs/adr/0007-run-trace-export-and-graph-doc.md).
 - **Settings** (`orchestrator.config`): `ORCH_*` environment variables, validated, including
   the model endpoint for the HTTP provider. See
   [`.env.example`](.env.example).
@@ -92,7 +99,7 @@ yet. Everything marked *planned* below is not implemented.
 ## Planned
 
 - Tool execution for workers (today only the allowed tool names reach the model)
-- Structured logs, execution trace export (JSON), graph visualization
+- Structured logs
 - A verified live run against a real model (Ollama or a hosted API)
 
 ## Setup
@@ -365,6 +372,148 @@ Final report
 (`tests/test_demo.py`) assert the exact event sequence and report without parsing stdout. The
 timeline contains no timestamps or durations, so two runs print the same text.
 
+## Run trace
+
+```powershell
+.venv\Scripts\python -m orchestrator.demo --trace-out run.json
+```
+
+prints the same timeline and also writes the run to `run.json` (one more line names the file).
+From code, `write_run_trace(state, path)` does the same for the final state of any run, and
+`load_run_trace(path)` returns it as a `RunTrace`:
+
+```python
+from pathlib import Path
+
+from orchestrator.tracing import load_run_trace
+
+run = load_run_trace(Path("run.json"))
+print(run.final_report.outcome)  # complete
+print([(f.task_id, f.attempt, f.kind.value) for f in run.task_failures if f.kind == "timeout"])
+# [('prices', 1, 'timeout'), ('prices', 2, 'timeout'), ('prices', 3, 'timeout')]
+```
+
+The file has one key per key of the graph state plus `schema_version`. This is the demo's file
+(836 lines), shortened: `...` marks entries left out, everything shown is as written.
+
+```json
+{
+  "final_report": {
+    "accepted": ["sources", "quotes", "figures", "compare"],
+    "contributions": [{"task_id": "sources", "used_for": "the reports the figures come from"}, ...],
+    "objective": "Brief on residential heat-pump prices in Germany for 2026",
+    "outcome": "complete",
+    "reassignments": [...],
+    "summary": "Two 2026 reports put the average installed heat-pump price at EUR 27,500, ...",
+    "unresolved": []
+  },
+  "objective": "Brief on residential heat-pump prices in Germany for 2026",
+  "plan": {
+    "objective": "Brief on residential heat-pump prices in Germany for 2026",
+    "tasks": [
+      ...,
+      {
+        "context_keys": [],
+        "depends_on": [],
+        "id": "quotes",
+        "instructions": "Collect published 2026 installed-price quotes from installer websites instead of the price feed, and report their median.",
+        "required_tools": ["search"],
+        "title": "Collect installer quotes"
+      },
+      ...
+    ]
+  },
+  "planner_failures": [],
+  "reassignments": [
+    {
+      "abandoned_id": "prices",
+      "failure": null,
+      "origin_id": "prices",
+      "reason": "attempt 3 failed (timeout, TimeoutError): no response within 0.2s",
+      "replacement_id": "quotes",
+      "timestamp": "2026-12-14T08:49:33.704383Z"
+    }
+  ],
+  "results": {
+    "quotes": {
+      "attempt": 1,
+      "data": {"median_price_eur": 29000, "quotes": 12},
+      "summary": "12 installer quotes for 2026, median installed price EUR 29,000",
+      "task_id": "quotes"
+    },
+    ...
+  },
+  "review_failures": [],
+  "schema_version": 1,
+  "task_failures": [
+    {
+      "attempt": 1,
+      "error_type": "ConnectionError",
+      "kind": "exception",
+      "message": "search service reset the connection",
+      "task_id": "sources",
+      "timestamp": "2026-12-14T08:49:33.071505Z"
+    },
+    ...
+  ],
+  "task_status": {
+    "compare": "succeeded",
+    "figures": "succeeded",
+    "prices": "abandoned",
+    "quotes": "succeeded",
+    "sources": "succeeded"
+  },
+  "trace": [
+    ...,
+    {
+      "detail": {"attempt": 3, "elapsed_ms": 213, "error_type": "TimeoutError", "kind": "timeout", "message": "no response within 0.2s"},
+      "event": "attempt_failed",
+      "node": "worker",
+      "task_id": "prices",
+      "timestamp": "2026-12-14T08:49:33.702499Z"
+    },
+    ...,
+    {
+      "detail": {"cause": "failure", "error_type": "TimeoutError", "failed_attempt": 3, "kind": "timeout", "reason": "retry budget exhausted after 3 attempt(s)"},
+      "event": "task_abandoned",
+      "node": "scheduler",
+      "task_id": "prices",
+      "timestamp": "2026-12-14T08:49:33.703513Z"
+    },
+    {
+      "detail": {"abandoned": "prices", "depends_on": [], "origin": "prices", "reason": "attempt 3 failed (timeout, TimeoutError): no response within 0.2s", "replacement": "quotes", "repointed": ["compare"], "title": "Collect installer quotes"},
+      "event": "task_reassigned",
+      "node": "reassign",
+      "task_id": "prices",
+      "timestamp": "2026-12-14T08:49:33.704404Z"
+    },
+    ...
+  ],
+  "verdicts": {
+    "figures": {"attempt": 3, "decision": "accept", "reasons": [], "task_id": "figures"},
+    ...
+  }
+}
+```
+
+In the file every object is written one key per line; short objects are folded onto one line
+above. What to know when reading it:
+
+- Keys are sorted at every level, so `plan.tasks`, `trace` and the other lists keep run order
+  while `task_status`, `results` and `verdicts` are alphabetical by task id.
+- `results` and `verdicts` hold the latest attempt per task. Earlier attempts are in `trace`
+  (`attempt_failed`, `result_rejected` with the judge's reasons) and in `task_failures`.
+- `trace` has 46 events for the demo, in the order the state holds them. Events of workers that
+  ran in the same step are grouped per worker, not sorted by timestamp.
+- Timestamps are UTC, as recorded by the nodes; they and `elapsed_ms` are the only values that
+  differ between two demo runs.
+- The file contains what the run's state contains and nothing about the machine: no paths, host
+  name, settings or environment variables. Failure messages are the text of the exception that
+  was caught, so with a real provider they can name the endpoint that failed.
+- `load_run_trace` raises `UnsupportedRunTraceVersionError` for any `schema_version` other than
+  1 and `MalformedRunTraceError` for a file that is not JSON or does not match the schema
+  (unknown keys included); both derive from `RunTraceError`.
+
 ## Layout
 
 ```
@@ -386,6 +535,9 @@ src/orchestrator/
   providers/scripted.py     ScriptedModel (deterministic replay, single or keyed scripts)
   providers/openai_compatible.py  OpenAICompatibleModel (/chat/completions over httpx)
   providers/factory.py      build_model(settings)
+  tracing/export.py         RunTrace, write_run_trace, load_run_trace (run.json)
+  tracing/graph_doc.py      render_mermaid, python -m orchestrator.tracing.graph_doc
+docs/graph.md               generated Mermaid diagram of the graph, nodes and edges explained
 docs/adr/                   architecture decision records
 tests/
 ```
