@@ -92,6 +92,9 @@ yet. Everything marked *planned* below is not implemented.
   Mermaid source of the compiled graph, which a test keeps identical to the diagram in
   [docs/graph.md](docs/graph.md). See
   [ADR 0007](docs/adr/0007-run-trace-export-and-graph-doc.md).
+- **Command line** (`orchestrator.cli`): `python -m orchestrator run "<objective>"` runs an
+  objective on the configured model server and prints the timeline and final report (see
+  [Using a real model](#using-a-real-model) and [ADR 0008](docs/adr/0008-run-command.md)).
 - **Settings** (`orchestrator.config`): `ORCH_*` environment variables, validated, including
   the model endpoint for the HTTP provider. See
   [`.env.example`](.env.example).
@@ -204,9 +207,9 @@ what a single real provider would use.
 
 `OpenAICompatibleModel` talks to any server that implements the OpenAI `/chat/completions` API;
 the default base URL is a local [Ollama](https://ollama.com) server. **Not yet verified live:**
-the provider is tested only against `httpx.MockTransport` (request shape, JSON parsing, retries,
-error mapping, a full graph run); no run against Ollama or a hosted API has been made on the
-development machine yet.
+the provider is tested against `httpx.MockTransport` (request shape, JSON parsing, retries, error
+mapping, a full graph run) and, through the `run` command, against a scripted HTTP server on
+localhost; no run against Ollama or a hosted API has been made on the development machine yet.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -227,7 +230,21 @@ $env:ORCH_MODEL_NAME = "llama3.1:8b"
 $env:ORCH_WORKER_TIMEOUT_SECONDS = "120"   # local models are often slower than the 30s default
 $env:ORCH_JUDGE_TIMEOUT_SECONDS = "120"
 $env:ORCH_SYNTHESIZER_TIMEOUT_SECONDS = "180"
+.venv\Scripts\python -m orchestrator run "Compare three vector databases and recommend one" --trace-out runs\run.json
 ```
+
+The command first asks the server for its model list, and stops there with one line if the server
+cannot be reached or refuses the key. Then it runs the graph and prints the timeline and the final
+report in the format shown under [Failure demo](#failure-demo). `--trace-out` also writes the
+[run trace](#run-trace); `--verbose` logs each decision to stderr while the run is in progress.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | outcome `complete` |
+| 1 | outcome `partial` or `failed`, the run hit `ORCH_MAX_GRAPH_STEPS` (the timeline up to that point is still printed and traced), or the trace file could not be written |
+| 2 | nothing was run: arguments, settings, or the model server |
+
+The same from Python:
 
 ```python
 import asyncio
@@ -522,6 +539,8 @@ src/orchestrator/
   schema.py                 domain models
   state.py                  LangGraph state and reducers
   graph.py                  graph assembly and run config
+  cli.py                    python -m orchestrator run "<objective>"
+  timeline.py               plain-text timeline and final report of a run
   demo.py                   deterministic failure demo (python -m orchestrator.demo)
   planning/dependencies.py  plan validation, layers, ready/blocked sets
   planning/planner.py       planner node

@@ -14,7 +14,11 @@ replacement (``reassign``); the synthesizer combines the accepted results into a
 ``FinalReport``. Only this module and :mod:`orchestrator.state` import LangGraph.
 """
 
+from dataclasses import dataclass
+from typing import cast
+
 from langchain_core.runnables import RunnableConfig
+from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
@@ -38,6 +42,16 @@ from orchestrator.workers.worker import WorkerInput, WorkerNode
 type OrchestratorGraph = CompiledStateGraph[
     OrchestratorState, None, OrchestratorState, OrchestratorState
 ]
+
+
+@dataclass(frozen=True)
+class GraphRun:
+    """The state a run left behind."""
+
+    state: OrchestratorState
+    finished: bool
+    """False when the step limit stopped the run; ``state`` is then the state after the last
+    completed step and has no final report."""
 
 
 def build_graph(
@@ -125,3 +139,20 @@ def route_ready_tasks(
 def run_config(settings: OrchestratorSettings) -> RunnableConfig:
     """Per-run config; ``recursion_limit`` bounds the total supersteps of one run."""
     return {"recursion_limit": settings.max_graph_steps}
+
+
+async def run_objective(
+    graph: OrchestratorGraph, objective: str, settings: OrchestratorSettings
+) -> GraphRun:
+    """Run ``objective`` to the end or to the step limit, keeping the state in both cases.
+
+    ``graph.ainvoke`` raises ``GraphRecursionError`` at the limit and the work done so far is
+    lost with it; following the state after each step keeps it.
+    """
+    state = OrchestratorState(objective=objective)
+    try:
+        async for values in graph.astream(state, config=run_config(settings), stream_mode="values"):
+            state = cast(OrchestratorState, values)
+    except GraphRecursionError:
+        return GraphRun(state, finished=False)
+    return GraphRun(state, finished=True)

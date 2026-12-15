@@ -46,6 +46,9 @@ logger = logging.getLogger(__name__)
 MAX_RETRY_AFTER_SECONDS: Final = 60.0
 """Upper bound on a server-requested ``Retry-After`` delay."""
 
+CHECK_TIMEOUT_SECONDS: Final = 10.0
+"""Upper bound on :meth:`OpenAICompatibleModel.list_models`, which should answer at once."""
+
 _DETAIL_LIMIT: Final = 300
 _FENCE = re.compile(r"\A\s*```[A-Za-z0-9_-]*[ \t]*\r?\n(?P<body>.*?)\r?\n?\s*```\s*\Z", re.DOTALL)
 
@@ -88,6 +91,7 @@ class OpenAICompatibleModel:
                 f"retry_base_delay_seconds must not be negative, got {retry_base_delay_seconds}"
             )
         self._url = f"{base_url.rstrip('/')}/chat/completions"
+        self._models_url = f"{base_url.rstrip('/')}/models"
         self._model = model
         self._api_key = api_key
         self._timeout_seconds = timeout_seconds
@@ -166,10 +170,37 @@ class OpenAICompatibleModel:
             body["response_format"] = {"type": "json_object"}
         return body
 
-    async def _post(self, body: dict[str, Any]) -> object:
+    async def list_models(self) -> tuple[str, ...] | None:
+        """Ask the server for its models, once and without retries, to check that it is usable.
+
+        Returns ``None`` when the server answers but has no usable ``/models`` list, which is
+        not required for chat completions.
+
+        Raises:
+            ProviderUnavailableError: no connection, a timeout, HTTP 429 or a 5xx.
+            ProviderRequestError: the server refused the credentials (HTTP 401 or 403).
+        """
+        timeout = min(self._timeout_seconds, CHECK_TIMEOUT_SECONDS)
+        async with httpx.AsyncClient(transport=self._transport, timeout=timeout) as client:
+            try:
+                response = await client.get(self._models_url, headers=self._headers())
+            except httpx.TransportError as error:
+                raise ProviderUnavailableError(1, f"{type(error).__name__}: {error}") from error
+        status_code = response.status_code
+        if status_code in (401, 403):
+            raise ProviderRequestError(status_code, self._detail(response))
+        if status_code == 429 or status_code >= 500:
+            raise ProviderUnavailableError(1, f"HTTP {status_code}", status_code)
+        return _model_ids(_decode_json(response)) if response.is_success else None
+
+    def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}
         if self._api_key is not None:
             headers["Authorization"] = f"Bearer {self._api_key.get_secret_value()}"
+        return headers
+
+    async def _post(self, body: dict[str, Any]) -> object:
+        headers = self._headers()
         attempts = self._max_retries + 1
         async with httpx.AsyncClient(
             transport=self._transport, timeout=self._timeout_seconds
@@ -244,6 +275,15 @@ def _decode_json(response: httpx.Response) -> object:
         return response.json()
     except ValueError:
         return response.text
+
+
+def _model_ids(payload: object) -> tuple[str, ...] | None:
+    """The ids in an OpenAI-style ``{"data": [{"id": ...}]}`` list; ``None`` for other shapes."""
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return None
+    ids = [entry.get("id") for entry in entries if isinstance(entry, dict)]
+    return tuple(model_id for model_id in ids if isinstance(model_id, str))
 
 
 def _reply_content(payload: object, schema_name: str) -> tuple[str, str | None]:

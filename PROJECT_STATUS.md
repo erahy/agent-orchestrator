@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-14 (session 8)
+Last updated: 2026-12-15 (session 9)
 
 ## Objective
 
@@ -21,12 +21,14 @@ src/orchestrator/
                    PlannerFailure, JudgeOutput/JudgeVerdict, ReviewFailure, TraceEvent
                    (Pydantic, frozen, extra fields rejected)
   state.py         OrchestratorState TypedDict with reducers for parallel writes
-  demo.py          python -m orchestrator.demo: scripted four-task failure run, run_demo(),
-                   render_timeline(state) (plain text from the trace + FinalReport)
+  cli.py           python -m orchestrator run "<objective>" [--trace-out PATH] [--verbose]: server
+                   check, run, timeline + report; exit 0 complete, 1 incomplete, 2 not started
+  timeline.py      render_timeline(state): plain text from the plan, trace and FinalReport
+  demo.py          python -m orchestrator.demo: scripted four-task failure run, run_demo()
   graph.py         build_graph(): START -> planner -> scheduler -(Send per ready task)-> worker
                    -> judge -> scheduler ... -> synthesizer -> END; scheduler -> reassign
                    -> scheduler when an abandoned task awaits a replacement; run_config() sets
-                   recursion_limit
+                   recursion_limit; run_objective() keeps the last state when the limit is hit
   planning/
     dependencies.py  validate_plan, topological layers, ready set, blocked-by-abandoned
     planner.py       planner node: generate -> schema + dependency validation -> bounded re-ask
@@ -52,7 +54,8 @@ src/orchestrator/
                    call-order mode (planner) and keyed mode (one script per task id), Delayed
     openai_compatible.py  OpenAICompatibleModel: httpx client for /chat/completions (Ollama,
                    OpenAI, vLLM); schema in the system prompt + response_format; bounded
-                   backoff retries on 429/5xx/transport errors; typed provider errors
+                   backoff retries on 429/5xx/transport errors; typed provider errors;
+                   list_models() as a one-request usability check
     factory.py     build_model(settings) for the openai_compatible provider
   tracing/
     export.py      RunTrace (schema_version 1, mirrors OrchestratorState), build / dump / write /
@@ -81,13 +84,13 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon -> reassign -> recovered dependant) |
 | 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`; no structured logs) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
-| 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report) |
-| 14 | Documentation and deployment | Partial (README, ADRs 0001-0007, graph doc; no Docker) |
-| – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP only, no live run yet |
+| 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server) |
+| 14 | Documentation and deployment | Partial (README, ADRs 0001-0008, graph doc; no Docker) |
+| – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP and a scripted localhost server, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
 
 Delivery schedule position: Week 2 (Core functionality, Dec 10–16). Ahead of plan: judge, retries
-and the synthesizer were scheduled for Weeks 2–4. Still missing for the Definition of done: a run entry point for a real objective, a verified live provider run, structured logging, Docker.
+and the synthesizer were scheduled for Weeks 2–4. Still missing for the Definition of done: a verified live provider run, structured logging, Docker.
 
 ## Completed tasks
 
@@ -138,9 +141,14 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   mermaid block plus hand-written node and edge notes, sync test tolerant of CRLF checkouts),
   README "Run trace" section, 52 new tests, ADR 0007.
 
+- 2026-12-15: `run` command (`cli.py`, `__main__.py`) with a `GET /models` check, exit codes and
+  `--trace-out`; `run_objective` / `GraphRun` keep the state when the step limit stops a run
+  (previously lost with `GraphRecursionError`); `render_timeline` moved to `timeline.py` and now
+  explains rejected plans (`plan_rejected` events carry the failure message); output survives
+  consoles that cannot encode the model's text. 25 new tests, ADR 0008.
+
 ## Remaining tasks
 
-- A CLI entry point that runs a real objective (and can write a run trace).
 - A live run against Ollama (or any OpenAI-compatible server) once one is available here.
 - Structured logging, end-to-end tests, Docker.
 
@@ -149,7 +157,8 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
 - Run trace: events are exported in state order (parallel workers' events are grouped per worker,
   not sorted by timestamp); `results` and `verdicts` hold the latest attempt only (earlier ones are
   in `trace` and `task_failures`); failure messages are verbatim exception text, so with a real
-  provider they could name an endpoint; a run that raises (`GraphRecursionError`) exports nothing;
+  provider they could name an endpoint; a run stopped by the step limit is exported without a final
+  report, and nothing in the file says that the limit was the reason;
   the loader validates fields but not reducer invariants. No migration code: any layout change
   bumps `schema_version`.
 - `docs/graph.md` shows the `Send` fan-out as one dotted edge to a single `worker` node; a
@@ -167,7 +176,8 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   trace event.
 - Each dependency layer and each retry round costs three graph steps (scheduler, worker, judge),
   plus planner and synthesizer once, so `ORCH_MAX_GRAPH_STEPS=50` allows ~15 rounds; hitting it
-  raises `GraphRecursionError` and no final report is written.
+  ends the run without synthesis (`run_objective` keeps the state, plain `graph.ainvoke` raises).
+- The `run` command shows no progress without `--verbose`, and Ctrl+C loses the run's state.
 - Tools are passed to workers as names in the prompt only; no tool is executed.
 - `task_script_key` relies on the first line of worker and judge prompts (`Task id: <id>`).
 - The OpenAI-compatible provider has never been run against a live server (no Ollama or API key
@@ -183,6 +193,12 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-15: `pytest` 329 passed, including one that runs `python -m orchestrator run` as a process
+against a scripted HTTP server on localhost; `ruff check`, `ruff format --check`, `mypy src` (strict,
+28 source files) clean; `python -m orchestrator.demo` exits 0 and
+`python -m orchestrator.tracing.graph_doc` reports the doc up to date. No live provider run (no
+model server or key on this PC).
 
 2026-12-14: `pytest` 304 passed; `ruff check`, `ruff format --check`, `mypy src` (strict, 25
 source files) clean; `python -m orchestrator.demo` exits 0 with and without `--trace-out`;
@@ -235,22 +251,25 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 - ADR 0007: `RunTrace` mirrors the state and reuses the schema models; one integer schema version,
   no migrations; the trace flag belongs to the demo, not to `ORCH_*` settings; the graph diagram is
   generated and a test compares it with the committed doc instead of rewriting it.
+- ADR 0008: the server is checked once before a run and never retried there; a model missing from
+  `/models` is a warning; exit 0 only for `complete`; a step-limited run keeps its state.
 - langchain-core is declared as a direct dependency because `graph.py` imports `RunnableConfig`.
 
 ## Recommended next tasks
 
-1. A CLI entry point (`python -m orchestrator run "<objective>" [--trace-out PATH]`) using
-   `build_model(settings)`, with a clear exit code and message when no model server is reachable,
-   tested over a mocked transport.
-2. Structured (JSON) logging with run id / node / task id fields.
+1. Structured (JSON) logging with run id, node and task id fields, also used for live progress in
+   the `run` command.
+2. Tool execution for workers: today `required_tools` only names tools in the prompt, so a worker
+   cannot do anything a model call cannot.
 3. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model.
+4. Dockerfile for the `run` and demo commands (building it needs Docker, which does not run on this
+   PC at the moment).
 
 ## Exact next step
 
-Add `orchestrator/cli.py` and `__main__.py`: `python -m orchestrator run "<objective>"` builds the
-model from `ORCH_MODEL_*`, checks the server is reachable before the run (exit 2 with a one-line
-message when it is not, as browser-agent's demo does), runs the graph, prints the timeline (move
-`render_timeline` out of `demo.py` into a shared module) and the FinalReport, and writes a run trace
-with `--trace-out`. Cover it with `httpx.MockTransport` tests, including a provider failure mid-run
-that still ends with a report or a clean error instead of a traceback.
+Add `orchestrator/observability.py`: a JSON formatter and a `run_id` / `task_id` context that the
+worker and judge nodes set around each model call, so provider retry warnings name the task they
+belong to. `python -m orchestrator run --log-format json|text` selects it and the run id is also
+written to the run trace (bump `schema_version` to 2 and say in ADR 0007's successor why). Cover it
+with a test that runs parallel workers and checks that every log line carries the right task id.

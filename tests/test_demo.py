@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.demo import demo_settings, main, ordered_trace, render_timeline, run_demo
+from orchestrator.demo import demo_settings, main, run_demo
 from orchestrator.schema import FailureKind, RunOutcome, TaskStatus, Verdict
 from orchestrator.state import OrchestratorState
+from orchestrator.timeline import ordered_trace, render_timeline
 from orchestrator.tracing import RunTrace, load_run_trace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

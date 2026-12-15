@@ -27,3 +27,6 @@ htmlcov/
 *.swp
 .DS_Store
 Thumbs.db
+
+# Run traces written by the run command (see README)
+/runs/

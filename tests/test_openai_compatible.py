@@ -25,7 +25,7 @@ from orchestrator.providers import (
 )
 from orchestrator.providers.openai_compatible import strip_code_fence
 from orchestrator.schema import RunOutcome, TaskStatus
-from orchestrator.workers import task_script_key
+from tests.fake_server import PLAN, FakeServer, completion, reply
 
 BASE_URL = "http://llm.test/v1"
 API_KEY = "sk-test-not-a-real-key-123"
@@ -43,24 +43,6 @@ class Answer(BaseModel):
 
 
 type Handler = Callable[[httpx.Request], httpx.Response]
-
-
-def completion(content: str | None, *, finish_reason: str = "stop") -> dict[str, Any]:
-    return {
-        "id": "chatcmpl-1",
-        "object": "chat.completion",
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": content},
-                "finish_reason": finish_reason,
-            }
-        ],
-    }
-
-
-def reply(content: str | None, **kwargs: str) -> httpx.Response:
-    return httpx.Response(200, json=completion(content, **kwargs))
 
 
 class Recorder:
@@ -453,51 +435,6 @@ def test_constructor_rejects_bad_arguments() -> None:
 
 # --- the provider inside the orchestrator ----------------------------------------------------
 
-PLAN: dict[str, Any] = {
-    "objective": "Write a short brief",
-    "tasks": [
-        {"id": "facts", "title": "Facts", "instructions": "Collect facts."},
-        {"id": "risks", "title": "Risks", "instructions": "List risks."},
-        {
-            "id": "brief",
-            "title": "Brief",
-            "instructions": "Write the brief.",
-            "depends_on": ["facts", "risks"],
-        },
-    ],
-}
-
-
-class FakeServer:
-    """Mock /chat/completions endpoint for a whole run, answering by requested schema.
-
-    It reads the schema name from ``response_format`` and the task id from the first user
-    message, the same way a test reader would; it is not a language model.
-    """
-
-    def __init__(self) -> None:
-        self.schemas: list[str] = []
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        schema = body["response_format"]["json_schema"]["name"]
-        self.schemas.append(schema)
-        messages = [Message.model_validate(message) for message in body["messages"]]
-        content: dict[str, Any]
-        if schema == "Plan":
-            content = PLAN
-        elif schema == "WorkerOutput":
-            task_id = task_script_key(messages, schema)
-            content = {"summary": f"{task_id} done", "data": {"task": task_id}}
-        elif schema == "JudgeOutput":
-            content = {"decision": "accept"}
-        else:
-            content = {
-                "summary": "brief written from facts and risks",
-                "contributions": [{"task_id": "brief", "used_for": "the final text"}],
-            }
-        return reply(f"```json\n{json.dumps(content)}\n```")
-
 
 def provider_settings() -> OrchestratorSettings:
     return OrchestratorSettings(
@@ -537,3 +474,52 @@ def test_full_graph_runs_on_the_provider_over_a_mock_transport() -> None:
     assert server.schemas.count("WorkerOutput") == 3
     assert server.schemas.count("JudgeOutput") == 3
     assert server.schemas[-1] == "SynthesisOutput"
+
+
+# --- the /models check -----------------------------------------------------------------------
+
+
+def list_models(handler: Handler, **kwargs: Any) -> tuple[str, ...] | None:
+    return asyncio.run(make_model(handler, **kwargs).list_models())
+
+
+def test_list_models_returns_the_listed_ids_and_sends_the_key() -> None:
+    endpoint = Recorder(httpx.Response(200, json={"data": [{"id": "a"}, {"id": "b"}, {"x": 1}]}))
+    assert list_models(endpoint, api_key=API_KEY) == ("a", "b")
+    request = endpoint.requests[0]
+    assert (request.method, str(request.url)) == ("GET", f"{BASE_URL}/models")
+    assert request.headers["Authorization"] == f"Bearer {API_KEY}"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(404),
+        httpx.Response(200, text="<html>"),
+        httpx.Response(200, json=["a"]),
+        httpx.Response(200, json={"data": None}),
+    ],
+)
+def test_list_models_is_none_when_the_server_has_no_usable_list(response: httpx.Response) -> None:
+    assert list_models(Recorder(response)) is None
+
+
+@pytest.mark.parametrize(
+    ("response", "error"),
+    [
+        (httpx.ConnectError("refused"), ProviderUnavailableError),
+        (httpx.ReadTimeout("slow"), ProviderUnavailableError),
+        (httpx.Response(503), ProviderUnavailableError),
+        (httpx.Response(429), ProviderUnavailableError),
+        (httpx.Response(401, text=f"bad key {API_KEY}"), ProviderRequestError),
+        (httpx.Response(403), ProviderRequestError),
+    ],
+)
+def test_list_models_failures_are_typed_and_not_retried(
+    response: httpx.Response | Exception, error: type[Exception]
+) -> None:
+    endpoint = Recorder(response)
+    with pytest.raises(error) as raised:
+        list_models(endpoint, api_key=API_KEY)
+    assert len(endpoint.requests) == 1
+    assert API_KEY not in str(raised.value)

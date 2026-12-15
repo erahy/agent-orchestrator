@@ -133,6 +133,7 @@ async def plan_objective(
                     "attempt": attempt,
                     "kind": failure.kind.value,
                     "error_type": failure.error_type,
+                    "message": failure.message,
                 },
             )
         )

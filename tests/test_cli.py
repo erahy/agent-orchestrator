@@ -1,0 +1,278 @@
+"""``python -m orchestrator run`` against a scripted server; no language model is involved."""
+
+import io
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import httpx
+import pytest
+
+from orchestrator.cli import EXIT_COMPLETE, EXIT_INCOMPLETE, EXIT_NOT_STARTED, main
+from orchestrator.schema import RunOutcome, TaskStatus
+from orchestrator.tracing import load_run_trace
+from tests.fake_server import FakeServer, reply
+
+type Handler = Callable[[httpx.Request], httpx.Response]
+
+
+@pytest.fixture(autouse=True)
+def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
+    """No local .env file, and the CLI's log level does not leak into other tests."""
+    monkeypatch.chdir(tmp_path)
+    logger = logging.getLogger("orchestrator")
+    level = logger.level
+    yield
+    logger.setLevel(level)
+
+
+@pytest.fixture
+def configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ORCH_MODEL_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("ORCH_MODEL_NAME", "test-model")
+    monkeypatch.setenv("ORCH_MODEL_BASE_URL", "http://llm.test/v1")
+    monkeypatch.setenv("ORCH_MODEL_MAX_RETRIES", "0")
+
+
+def run(*argv: str, handler: Handler | None = None) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    code = main(
+        ["run", *argv],
+        out=out,
+        err=err,
+        transport=httpx.MockTransport(handler or FakeServer()),
+    )
+    return code, out.getvalue(), err.getvalue()
+
+
+def schema_of(request: httpx.Request) -> str | None:
+    """The requested schema's name; ``None`` for the ``/models`` check."""
+    if request.method == "GET":
+        return None
+    name: str = json.loads(request.content)["response_format"]["json_schema"]["name"]
+    return name
+
+
+@pytest.mark.usefixtures("configured")
+def test_complete_run_prints_the_report_and_writes_the_trace(tmp_path: Path) -> None:
+    path = tmp_path / "runs" / "run.json"
+    code, out, err = run("  Write a short brief ", "--trace-out", str(path))
+
+    assert (code, err) == (EXIT_COMPLETE, "")
+    assert out.startswith("Objective: Write a short brief\n")
+    assert "outcome:  complete" in out
+    assert "brief written from facts and risks" in out
+    assert f"Run trace written to {path}" in out
+    trace = load_run_trace(path)
+    assert trace.objective == "Write a short brief"
+    assert trace.final_report is not None
+    assert trace.final_report.outcome is RunOutcome.COMPLETE
+
+
+@pytest.mark.usefixtures("configured")
+def test_server_failing_mid_run_ends_with_a_partial_report() -> None:
+    server = FakeServer()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if schema_of(request) == "WorkerOutput" and b"Task id: risks" in request.content:
+            return httpx.Response(500)
+        if schema_of(request) == "Task":  # The planner is asked to replace the abandoned task.
+            return httpx.Response(500)
+        return server(request)
+
+    code, out, _ = run("Write a short brief", handler=handler)
+
+    assert code == EXIT_INCOMPLETE
+    assert "outcome:  partial" in out
+    assert "risks: ABANDONED" in out
+    assert "ProviderUnavailableError: model endpoint unavailable after 1 attempt(s)" in out
+    assert "blocked [brief]" in out
+
+
+@pytest.mark.usefixtures("configured")
+def test_planner_failures_are_explained_in_the_timeline() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(404)
+        return httpx.Response(404, text="model 'test-model' not found")
+
+    code, out, err = run("Write a short brief", handler=handler)
+
+    assert (code, err) == (EXIT_INCOMPLETE, "")
+    assert "plan attempt 1 REJECTED (exception)" in out
+    assert "why: ProviderRequestError: model request rejected with HTTP 404" in out
+    assert "planning FAILED after 2 attempt(s)" in out
+    assert "outcome:  failed" in out
+
+
+@pytest.mark.usefixtures("configured")
+def test_step_limit_keeps_the_work_done_so_far(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ORCH_MAX_GRAPH_STEPS", "4")  # planner, scheduler, workers, judge
+    path = tmp_path / "run.json"
+    code, out, err = run("Write a short brief", "--trace-out", str(path))
+
+    assert code == EXIT_INCOMPLETE
+    assert "stopped after 4 graph steps (ORCH_MAX_GRAPH_STEPS)" in err
+    assert "facts attempt 1: verdict accept" in out
+    assert "No final report." in out
+    trace = load_run_trace(path)
+    assert trace.final_report is None
+    assert set(trace.results) == {"facts", "risks"}
+    assert trace.task_status["brief"] is TaskStatus.PENDING
+
+
+@pytest.mark.usefixtures("configured")
+def test_unlisted_model_is_only_a_warning() -> None:
+    server = FakeServer()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "test-model:latest"}]})
+        return server(request)
+
+    code, _, err = run("Write a short brief", handler=handler)
+    assert code == EXIT_COMPLETE
+    assert "does not list model 'test-model'; it lists: test-model:latest" in err
+
+
+def _refuse(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("connection refused", request=request)
+
+
+@pytest.mark.usefixtures("configured")
+@pytest.mark.parametrize(
+    ("handler", "message"),
+    [
+        (_refuse, "ConnectError: connection refused"),
+        (lambda _: httpx.Response(503), "HTTP 503"),
+        (lambda _: httpx.Response(401, text="bad key"), "HTTP 401: bad key"),
+    ],
+)
+def test_unusable_server_stops_before_the_run(handler: Handler, message: str) -> None:
+    code, out, err = run("Write a short brief", handler=handler)
+    assert (code, out) == (EXIT_NOT_STARTED, "")
+    assert "http://llm.test/v1 is not usable" in err
+    assert message in err
+
+
+def test_scripted_provider_is_refused_with_instructions() -> None:
+    code, out, err = run("Write a short brief")
+    assert (code, out) == (EXIT_NOT_STARTED, "")
+    assert "ORCH_MODEL_PROVIDER=openai_compatible" in err
+
+
+def test_invalid_settings_do_not_echo_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ORCH_MODEL_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("ORCH_MODEL_API_KEY", "test-key-not-real")
+    code, _, err = run("Write a short brief")
+    assert code == EXIT_NOT_STARTED
+    assert "ORCH_MODEL_NAME" in err
+    assert "test-key-not-real" not in err
+
+
+@pytest.mark.usefixtures("configured")
+def test_unusable_arguments_are_refused_before_any_request(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no request expected")
+
+    for argv, message in [
+        (["   "], "must not be empty"),
+        (["x", "--trace-out", str(tmp_path)], "is a directory"),
+    ]:
+        code, out, err = run(*argv, handler=handler)
+        assert (code, out) == (EXIT_NOT_STARTED, "")
+        assert message in err
+
+
+@pytest.mark.usefixtures("configured")
+def test_unwritable_trace_still_prints_the_report(tmp_path: Path) -> None:
+    (tmp_path / "file").write_text("", encoding="utf-8")
+    code, out, err = run("Write a short brief", "--trace-out", str(tmp_path / "file" / "run.json"))
+    assert code == EXIT_INCOMPLETE
+    assert "outcome:  complete" in out
+    assert "could not write the run trace" in err
+
+
+@pytest.mark.usefixtures("configured")
+def test_output_survives_a_stream_that_cannot_encode_the_answer() -> None:
+    server = FakeServer()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if schema_of(request) == "SynthesisOutput":
+            return reply(json.dumps({"summary": "cost \u2265 5 \u4e07"}))
+        return server(request)
+
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding="cp1252")
+    code = main(
+        ["run", "Write a short brief"],
+        out=out,
+        err=io.StringIO(),
+        transport=httpx.MockTransport(handler),
+    )
+    out.flush()
+    assert code == EXIT_COMPLETE
+    assert b"cost \\u2265 5 \\u4e07" in raw.getvalue()
+
+
+@pytest.fixture
+def http_server() -> Iterator[str]:
+    """:class:`FakeServer` behind a real socket on 127.0.0.1; yields its base URL."""
+    fake = FakeServer()
+
+    class RequestHandler(BaseHTTPRequestHandler):
+        def _answer(self) -> None:
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            response = fake(
+                httpx.Request(self.command, f"http://llm.test{self.path}", content=body)
+            )
+            self.send_response(response.status_code)
+            self.send_header("Content-Length", str(len(response.content)))
+            self.end_headers()
+            self.wfile.write(response.content)
+
+        do_GET = do_POST = _answer  # noqa: N815
+
+        def log_message(self, format: str, *args: object) -> None:
+            """Keep the test output clean."""
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RequestHandler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1"
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def test_module_runs_an_objective_over_real_http(http_server: str, tmp_path: Path) -> None:
+    env = {
+        **os.environ,
+        "ORCH_MODEL_PROVIDER": "openai_compatible",
+        "ORCH_MODEL_NAME": "test-model",
+        "ORCH_MODEL_BASE_URL": http_server,
+        "NO_PROXY": "127.0.0.1",
+    }
+    completed = subprocess.run(
+        [sys.executable, "-m", "orchestrator", "run", "Write a short brief", "--verbose"],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=tmp_path,
+        env=env,
+        timeout=60,
+    )
+    assert completed.returncode == EXIT_COMPLETE, completed.stderr
+    assert "outcome:  complete" in completed.stdout
+    assert "INFO orchestrator.planning.planner: plan accepted on attempt 1" in completed.stderr
+    assert "Traceback" not in completed.stderr
