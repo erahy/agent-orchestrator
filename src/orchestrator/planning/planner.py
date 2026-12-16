@@ -10,6 +10,7 @@ planner never raises for bad model output or provider errors.
 import logging
 from typing import TypedDict
 
+from orchestrator.observability import log_context
 from orchestrator.planning.dependencies import PlanValidationError, validate_plan
 from orchestrator.providers.base import InvalidModelOutputError, Message, Role, StructuredModel
 from orchestrator.schema import (
@@ -157,9 +158,10 @@ class PlannerNode:
         self.max_attempts = max_attempts
 
     async def __call__(self, state: OrchestratorState) -> PlannerUpdate:
-        return await plan_objective(
-            state["objective"], model=self.model, max_attempts=self.max_attempts
-        )
+        with log_context(node=NODE_NAME):
+            return await plan_objective(
+                state["objective"], model=self.model, max_attempts=self.max_attempts
+            )
 
 
 def _rejection_feedback(rejected_output: str, failure: PlannerFailure) -> list[Message]:

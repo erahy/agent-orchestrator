@@ -82,6 +82,8 @@ def merge_verdicts(
 
 class OrchestratorState(TypedDict, total=False):
     objective: Required[str]
+    run_id: str
+    """Set by ``run_objective``; also on every log line of the run."""
     plan: Plan | None
     task_status: Annotated[dict[str, TaskStatus], merge_statuses]
     results: Annotated[dict[str, WorkerResult], merge_results]

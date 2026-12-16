@@ -7,7 +7,7 @@
 The file is UTF-8 JSON with sorted keys, two-space indentation and ``\\n`` line endings. It holds
 only what the state holds: no file paths, host names, settings or environment variables.
 Timestamps are the ones the nodes recorded, so two runs of the same plan give files that differ
-only in their ``timestamp`` values (and in ``elapsed_ms`` trace details). See
+only in their ``run_id`` and ``timestamp`` values (and in ``elapsed_ms`` trace details). See
 docs/adr/0007-run-trace-export-and-graph-doc.md.
 """
 
@@ -33,7 +33,7 @@ from orchestrator.schema import (
 )
 from orchestrator.state import OrchestratorState
 
-SCHEMA_VERSION: Final = 1
+SCHEMA_VERSION: Final = 2
 """Version of the ``run.json`` layout. Raise it whenever a field is added, removed or changes
 meaning; :func:`load_run_trace` refuses every other version."""
 
@@ -63,7 +63,9 @@ class RunTrace(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    schema_version: Literal[1] = SCHEMA_VERSION
+    schema_version: Literal[2] = SCHEMA_VERSION
+    run_id: NonEmptyStr | None = None
+    """Matches the ``run_id`` of the run's log lines; ``None`` for a graph invoked directly."""
     objective: NonEmptyStr
     plan: Plan | None = None
     """The plan as it stood at the end of the run (replacement tasks included); ``None`` when
@@ -87,6 +89,7 @@ class RunTrace(BaseModel):
 def build_run_trace(state: OrchestratorState) -> RunTrace:
     """Copy a final graph state into a :class:`RunTrace`; keys the run never wrote are empty."""
     return RunTrace(
+        run_id=state.get("run_id"),
         objective=state["objective"],
         plan=state.get("plan"),
         task_status=dict(state.get("task_status", {})),

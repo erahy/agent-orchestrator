@@ -18,6 +18,7 @@ from typing import TypedDict
 
 from pydantic import JsonValue, ValidationError
 
+from orchestrator.observability import log_context
 from orchestrator.providers.base import InvalidModelOutputError, Message, Role, StructuredModel
 from orchestrator.schema import (
     FailureKind,
@@ -213,9 +214,10 @@ class WorkerNode:
 
     async def __call__(self, state: WorkerInput) -> WorkerUpdate:
         """``state`` is this worker's own ``Send`` payload, not the graph state."""
-        return await run_worker_attempt(
-            state, model=self.model, timeout_seconds=self.timeout_seconds
-        )
+        with log_context(node=NODE_NAME, task_id=state["task"].id, attempt=state["attempt"]):
+            return await run_worker_attempt(
+                state, model=self.model, timeout_seconds=self.timeout_seconds
+            )
 
 
 def _elapsed_ms(start: float) -> int:

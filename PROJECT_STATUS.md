@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-15 (session 9)
+Last updated: 2026-12-16 (session 10)
 
 ## Objective
 
@@ -21,8 +21,10 @@ src/orchestrator/
                    PlannerFailure, JudgeOutput/JudgeVerdict, ReviewFailure, TraceEvent
                    (Pydantic, frozen, extra fields rejected)
   state.py         OrchestratorState TypedDict with reducers for parallel writes
-  cli.py           python -m orchestrator run "<objective>" [--trace-out PATH] [--verbose]: server
-                   check, run, timeline + report; exit 0 complete, 1 incomplete, 2 not started
+  cli.py           python -m orchestrator run "<objective>" [--trace-out PATH] [--verbose]
+                   [--log-format text|json]: server check, run, timeline + report; exit 0 complete, 1 incomplete, 2 not started
+  observability.py log_context (run id, node, task id, attempt in a context variable), JSON and
+                   text formatters, logging_to(stream)
   timeline.py      render_timeline(state): plain text from the plan, trace and FinalReport
   demo.py          python -m orchestrator.demo: scripted four-task failure run, run_demo()
   graph.py         build_graph(): START -> planner -> scheduler -(Send per ready task)-> worker
@@ -58,7 +60,7 @@ src/orchestrator/
                    list_models() as a one-request usability check
     factory.py     build_model(settings) for the openai_compatible provider
   tracing/
-    export.py      RunTrace (schema_version 1, mirrors OrchestratorState), build / dump / write /
+    export.py      RunTrace (schema_version 2, mirrors OrchestratorState), build / dump / write /
                    load_run_trace, typed errors for malformed files and unknown versions
     graph_doc.py   render_mermaid(graph); python -m orchestrator.tracing.graph_doc rewrites the
                    mermaid block in docs/graph.md
@@ -82,15 +84,15 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 8 | Conditional graph routing | Done (accept / revise / retry / abandon in the scheduler; scheduler -> synthesizer when nothing is ready) |
 | 9 | Retry and recovery mechanisms | Done (planner re-ask; bounded task retries for failures and rejections; planner reassignment of abandoned tasks bounded per lineage, ADR 0006) |
 | 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon -> reassign -> recovered dependant) |
-| 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`; no structured logs) |
+| 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server) |
-| 14 | Documentation and deployment | Partial (README, ADRs 0001-0008, graph doc; no Docker) |
+| 14 | Documentation and deployment | Partial (README, ADRs 0001-0009, graph doc; no Docker) |
 | – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP and a scripted localhost server, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
 
 Delivery schedule position: Week 2 (Core functionality, Dec 10–16). Ahead of plan: judge, retries
-and the synthesizer were scheduled for Weeks 2–4. Still missing for the Definition of done: a verified live provider run, structured logging, Docker.
+and the synthesizer were scheduled for Weeks 2–4. Still missing for the Definition of done: a verified live provider run, worker tools, Docker.
 
 ## Completed tasks
 
@@ -147,10 +149,15 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   explains rejected plans (`plan_rejected` events carry the failure message); output survives
   consoles that cannot encode the model's text. 25 new tests, ADR 0008.
 
+- 2026-12-16: structured logging (`observability.py`): run id, node, task id and attempt on every log
+  line through a context variable set by the nodes, so provider retry warnings name their task;
+  `run --log-format json`; `run_id` in the state and the run trace (schema version 2); the `run`
+  command's logging no longer depends on the host's root logger. 14 new tests, ADR 0009.
+
 ## Remaining tasks
 
 - A live run against Ollama (or any OpenAI-compatible server) once one is available here.
-- Structured logging, end-to-end tests, Docker.
+- Tool execution for workers, end-to-end tests, Docker.
 
 ## Known bugs and limitations
 
@@ -188,11 +195,16 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   short for a local CPU model.
 - Reasoning-model `<think>` blocks before the JSON are not stripped (only code fences).
 - One httpx client per `generate` call; no connection reuse between calls.
-- Logging is plain stdlib logging, not structured.
+- Log lines get their context while they are formatted, so a `QueueHandler` in a host application
+  would lose it. Argparse errors stay plain text with `--log-format json`.
 - langsmith (pulled in by langchain-core) emits a DeprecationWarning on Python 3.14; it is
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-16: `pytest` 343 passed; `ruff check`, `ruff format --check`, `mypy src` (strict, 29 source
+files) clean; `python -m orchestrator.demo --trace-out` exits 0 and the graph doc is up to date. No
+live provider run (no model server or key on this PC).
 
 2026-12-15: `pytest` 329 passed, including one that runs `python -m orchestrator run` as a process
 against a scripted HTTP server on localhost; `ruff check`, `ruff format --check`, `mypy src` (strict,
@@ -253,14 +265,15 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
   generated and a test compares it with the committed doc instead of rewriting it.
 - ADR 0008: the server is checked once before a run and never retried there; a model missing from
   `/models` is a warning; exit 0 only for `complete`; a step-limited run keeps its state.
+- ADR 0009: log context lives in a context variable set by the nodes, not in provider arguments; the
+  run id is part of the state so that the trace can mirror it.
 - langchain-core is declared as a direct dependency because `graph.py` imports `RunnableConfig`.
 
 ## Recommended next tasks
 
-1. Structured (JSON) logging with run id, node and task id fields, also used for live progress in
-   the `run` command.
-2. Tool execution for workers: today `required_tools` only names tools in the prompt, so a worker
+1. Tool execution for workers: today `required_tools` only names tools in the prompt, so a worker
    cannot do anything a model call cannot.
+2. GitHub Actions CI (ruff, mypy, pytest) on Linux and Windows, with a `.gitattributes` `eol=lf` rule.
 3. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model.
 4. Dockerfile for the `run` and demo commands (building it needs Docker, which does not run on this
@@ -268,8 +281,11 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 ## Exact next step
 
-Add `orchestrator/observability.py`: a JSON formatter and a `run_id` / `task_id` context that the
-worker and judge nodes set around each model call, so provider retry warnings name the task they
-belong to. `python -m orchestrator run --log-format json|text` selects it and the run id is also
-written to the run trace (bump `schema_version` to 2 and say in ADR 0007's successor why). Cover it
-with a test that runs parallel workers and checks that every log line carries the right task id.
+Add `orchestrator/tools/`: a `Tool` protocol (name, description, pydantic input model, async `call`),
+a `ToolRegistry`, and a bounded tool loop in the worker: the model answers either a `WorkerOutput` or
+a tool call, the call is checked against the task's `required_tools` (anything else is refused and
+fed back), the result is appended to the conversation, and the loop ends after
+`ORCH_MAX_TOOL_CALLS`. Tool errors are fed back to the model as data; the attempt timeout covers the
+whole loop. Record `tool_called` / `tool_failed` trace events. Start with one real, offline,
+side-effect-free tool (a calculator over a parsed expression, never `eval`) and validate planned
+tool names against the registry. Write the ADR first: it changes what a worker attempt is.

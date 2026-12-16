@@ -22,6 +22,7 @@ from typing import TypedDict
 
 from pydantic import JsonValue, ValidationError
 
+from orchestrator.observability import log_context
 from orchestrator.planning.dependencies import find_plan_issues
 from orchestrator.providers.base import InvalidModelOutputError, Message, Role, StructuredModel
 from orchestrator.schema import (
@@ -210,12 +211,14 @@ async def reassign_abandoned(state: OrchestratorState, *, model: StructuredModel
         origin = lineage_origin(records, task_id)
         reason = abandon_reason(state, task_id)
         messages = reassignment_messages(plan, statuses, task, failure_history(state, task_id))
-        outcome = await _ask_for_replacement(model, messages, plan, statuses, task_id)
+        with log_context(task_id=task_id):
+            outcome = await _ask_for_replacement(model, messages, plan, statuses, task_id)
         if isinstance(outcome, str):
             record = Reassignment(
                 abandoned_id=task_id, origin_id=origin, reason=reason, failure=outcome
             )
-            logger.warning("reassignment of %s failed: %s", task_id, outcome)
+            with log_context(task_id=task_id):
+                logger.warning("reassignment of %s failed: %s", task_id, outcome)
             trace.append(failed_event(NODE_NAME, record))
         else:
             plan, replacement = outcome
@@ -227,7 +230,8 @@ async def reassign_abandoned(state: OrchestratorState, *, model: StructuredModel
                 reason=reason,
                 replacement_id=replacement.id,
             )
-            logger.info("task %s reassigned to %s", task_id, replacement.id)
+            with log_context(task_id=task_id):
+                logger.info("task %s reassigned to %s", task_id, replacement.id)
             trace.append(
                 TraceEvent(
                     node=NODE_NAME,
@@ -274,7 +278,8 @@ class ReassignNode:
         self.model = model
 
     async def __call__(self, state: OrchestratorState) -> ReassignUpdate:
-        return await reassign_abandoned(state, model=self.model)
+        with log_context(node=NODE_NAME):
+            return await reassign_abandoned(state, model=self.model)
 
 
 async def _ask_for_replacement(

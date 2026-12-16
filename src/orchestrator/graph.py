@@ -16,6 +16,7 @@ replacement (``reassign``); the synthesizer combines the accepted results into a
 
 from dataclasses import dataclass
 from typing import cast
+from uuid import uuid4
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphRecursionError
@@ -26,6 +27,7 @@ from langgraph.types import Send
 from orchestrator.config import OrchestratorSettings
 from orchestrator.judge.judge import NODE_NAME as JUDGE_NODE
 from orchestrator.judge.judge import JudgeNode
+from orchestrator.observability import log_context
 from orchestrator.planning.planner import NODE_NAME as PLANNER_NODE
 from orchestrator.planning.planner import PlannerNode
 from orchestrator.planning.reassignment import NODE_NAME as REASSIGN_NODE
@@ -147,12 +149,16 @@ async def run_objective(
     """Run ``objective`` to the end or to the step limit, keeping the state in both cases.
 
     ``graph.ainvoke`` raises ``GraphRecursionError`` at the limit and the work done so far is
-    lost with it; following the state after each step keeps it.
+    lost with it; following the state after each step keeps it. Every run gets a random
+    ``run_id``, kept in the state and on the run's log lines.
     """
-    state = OrchestratorState(objective=objective)
-    try:
-        async for values in graph.astream(state, config=run_config(settings), stream_mode="values"):
-            state = cast(OrchestratorState, values)
-    except GraphRecursionError:
-        return GraphRun(state, finished=False)
+    run_id = uuid4().hex[:12]
+    state = OrchestratorState(objective=objective, run_id=run_id)
+    config = run_config(settings)
+    with log_context(run_id=run_id):
+        try:
+            async for values in graph.astream(state, config=config, stream_mode="values"):
+                state = cast(OrchestratorState, values)
+        except GraphRecursionError:
+            return GraphRun(state, finished=False)
     return GraphRun(state, finished=True)

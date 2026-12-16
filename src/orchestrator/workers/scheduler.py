@@ -38,6 +38,7 @@ from typing import TypedDict
 
 from pydantic import JsonValue
 
+from orchestrator.observability import log_context
 from orchestrator.planning.dependencies import ancestors, blocked_tasks, ready_tasks
 from orchestrator.planning.reassignment import (
     abandon_reason,
@@ -308,9 +309,10 @@ class SchedulerNode:
         self.max_reassignments = max_reassignments
 
     def __call__(self, state: OrchestratorState) -> SchedulerUpdate:
-        return schedule(
-            state, max_attempts=self.max_attempts, max_reassignments=self.max_reassignments
-        )
+        with log_context(node=NODE_NAME):
+            return schedule(
+                state, max_attempts=self.max_attempts, max_reassignments=self.max_reassignments
+            )
 
 
 def _describe_cause(cause: TaskFailure | JudgeVerdict) -> dict[str, JsonValue]:

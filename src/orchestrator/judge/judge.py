@@ -22,6 +22,7 @@ from typing import TypedDict
 
 from pydantic import JsonValue, ValidationError
 
+from orchestrator.observability import log_context
 from orchestrator.providers.base import InvalidModelOutputError, Message, Role, StructuredModel
 from orchestrator.schema import (
     FailureKind,
@@ -111,8 +112,9 @@ async def review_result(
     deadline = asyncio.timeout(timeout_seconds)
     kind: FailureKind
     try:
-        async with deadline:
-            output = await model.generate(judge_messages(plan, task, result), JudgeOutput)
+        with log_context(task_id=task.id, attempt=result.attempt):
+            async with deadline:
+                output = await model.generate(judge_messages(plan, task, result), JudgeOutput)
     except TimeoutError as error:
         if deadline.expired():
             kind, message = FailureKind.TIMEOUT, f"no verdict within {timeout_seconds:g}s"
@@ -149,6 +151,10 @@ class JudgeNode:
         self.timeout_seconds = timeout_seconds
 
     async def __call__(self, state: OrchestratorState) -> JudgeUpdate:
+        with log_context(node=NODE_NAME):
+            return await self._review(state)
+
+    async def _review(self, state: OrchestratorState) -> JudgeUpdate:
         plan = state.get("plan")
         pending = results_to_review(state)
         if plan is None or not pending:
@@ -166,14 +172,15 @@ class JudgeNode:
         for outcome in outcomes:
             if isinstance(outcome, ReviewFailure):
                 failures.append(outcome)
-                logger.warning(
-                    "review of task %s attempt %d failed (%s, %s): %s",
-                    outcome.task_id,
-                    outcome.attempt,
-                    outcome.kind,
-                    outcome.error_type,
-                    outcome.message,
-                )
+                with log_context(task_id=outcome.task_id, attempt=outcome.attempt):
+                    logger.warning(
+                        "review of task %s attempt %d failed (%s, %s): %s",
+                        outcome.task_id,
+                        outcome.attempt,
+                        outcome.kind,
+                        outcome.error_type,
+                        outcome.message,
+                    )
                 trace.append(
                     TraceEvent(
                         node=NODE_NAME,
@@ -189,9 +196,10 @@ class JudgeNode:
                 )
                 continue
             verdicts[outcome.task_id] = outcome
-            logger.info(
-                "task %s attempt %d: %s", outcome.task_id, outcome.attempt, outcome.decision
-            )
+            with log_context(task_id=outcome.task_id, attempt=outcome.attempt):
+                logger.info(
+                    "task %s attempt %d: %s", outcome.task_id, outcome.attempt, outcome.decision
+                )
             event = "result_accepted" if outcome.decision is Verdict.ACCEPT else "result_rejected"
             detail: dict[str, JsonValue] = {
                 "attempt": outcome.attempt,

@@ -2,7 +2,6 @@
 
 import io
 import json
-import logging
 import os
 import subprocess
 import sys
@@ -23,13 +22,9 @@ type Handler = Callable[[httpx.Request], httpx.Response]
 
 
 @pytest.fixture(autouse=True)
-def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
-    """No local .env file, and the CLI's log level does not leak into other tests."""
+def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """No local .env file."""
     monkeypatch.chdir(tmp_path)
-    logger = logging.getLogger("orchestrator")
-    level = logger.level
-    yield
-    logger.setLevel(level)
 
 
 @pytest.fixture
@@ -104,7 +99,8 @@ def test_planner_failures_are_explained_in_the_timeline() -> None:
 
     code, out, err = run("Write a short brief", handler=handler)
 
-    assert (code, err) == (EXIT_INCOMPLETE, "")
+    assert code == EXIT_INCOMPLETE
+    assert "plan rejected on attempt 1/2" in err
     assert "plan attempt 1 REJECTED (exception)" in out
     assert "why: ProviderRequestError: model request rejected with HTTP 404" in out
     assert "planning FAILED after 2 attempt(s)" in out
@@ -221,6 +217,43 @@ def test_output_survives_a_stream_that_cannot_encode_the_answer() -> None:
     out.flush()
     assert code == EXIT_COMPLETE
     assert b"cost \\u2265 5 \\u4e07" in raw.getvalue()
+
+
+@pytest.mark.usefixtures("configured")
+def test_json_log_format_makes_every_stderr_line_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ORCH_MAX_GRAPH_STEPS", "4")  # Stops early, so the CLI reports an error too.
+    path = tmp_path / "run.json"
+    server = FakeServer()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "another"}]})
+        return server(request)
+
+    code, out, err = run(
+        "Write a short brief", "--log-format", "json", "-v", "--trace-out", str(path),
+        handler=handler,
+    )  # fmt: skip
+
+    assert code == EXIT_INCOMPLETE
+    assert out.startswith("Objective: Write a short brief\n")
+    entries = [json.loads(line) for line in err.splitlines()]
+    assert entries[0]["level"] == "warning"
+    assert "does not list model" in entries[0]["message"]
+    assert entries[-1]["level"] == "error"
+    assert "stopped after 4 graph steps" in entries[-1]["message"]
+    run_ids = {entry["run_id"] for entry in entries if "run_id" in entry}
+    assert run_ids == {load_run_trace(path).run_id}
+
+
+def test_json_log_format_covers_refusals() -> None:
+    code, _, err = run("Write a short brief", "--log-format", "json")
+    assert code == EXIT_NOT_STARTED
+    entry = json.loads(err)
+    assert (entry["level"], entry["logger"]) == ("error", "orchestrator.cli")
+    assert "ORCH_MODEL_PROVIDER=openai_compatible" in entry["message"]
 
 
 @pytest.fixture

@@ -95,6 +95,10 @@ yet. Everything marked *planned* below is not implemented.
 - **Command line** (`orchestrator.cli`): `python -m orchestrator run "<objective>"` runs an
   objective on the configured model server and prints the timeline and final report (see
   [Using a real model](#using-a-real-model) and [ADR 0008](docs/adr/0008-run-command.md)).
+- **Structured logging** (`orchestrator.observability`): every log line of a run carries its run
+  id, node, task id and attempt, also for parallel workers and for code that knows nothing about
+  tasks, such as the provider's retry warnings. `run --log-format json` writes stderr as JSON
+  lines. See [ADR 0009](docs/adr/0009-structured-logging.md).
 - **Settings** (`orchestrator.config`): `ORCH_*` environment variables, validated, including
   the model endpoint for the HTTP provider. See
   [`.env.example`](.env.example).
@@ -102,7 +106,6 @@ yet. Everything marked *planned* below is not implemented.
 ## Planned
 
 - Tool execution for workers (today only the allowed tool names reach the model)
-- Structured logs
 - A verified live run against a real model (Ollama or a hosted API)
 
 ## Setup
@@ -237,6 +240,16 @@ The command first asks the server for its model list, and stops there with one l
 cannot be reached or refuses the key. Then it runs the graph and prints the timeline and the final
 report in the format shown under [Failure demo](#failure-demo). `--trace-out` also writes the
 [run trace](#run-trace); `--verbose` logs each decision to stderr while the run is in progress.
+
+With `--log-format json` everything the run writes to stderr is one JSON object per line. Without
+`--verbose` that is problems only, for example a retry inside one of several parallel workers
+(recorded against the scripted test server, not a model):
+
+```json
+{"run_id": "e3e5744e9bd8", "node": "worker", "task_id": "risks", "attempt": 1, "timestamp": "2026-12-16T08:18:54.834+00:00", "level": "warning", "logger": "orchestrator.providers.openai_compatible", "message": "model test-model request failed (HTTP 503); retry 1/2 in 0.00s"}
+```
+
+The `run_id` is also in the run trace.
 
 | Exit code | Meaning |
 |---|---|
@@ -411,7 +424,7 @@ print([(f.task_id, f.attempt, f.kind.value) for f in run.task_failures if f.kind
 ```
 
 The file has one key per key of the graph state plus `schema_version`. This is the demo's file
-(836 lines), shortened: `...` marks entries left out, everything shown is as written.
+(837 lines), shortened: `...` marks entries left out, everything shown is as written.
 
 ```json
 {
@@ -461,7 +474,8 @@ The file has one key per key of the graph state plus `schema_version`. This is t
     ...
   },
   "review_failures": [],
-  "schema_version": 1,
+  "run_id": null,
+  "schema_version": 2,
   "task_failures": [
     {
       "attempt": 1,
@@ -522,13 +536,15 @@ above. What to know when reading it:
   (`attempt_failed`, `result_rejected` with the judge's reasons) and in `task_failures`.
 - `trace` has 46 events for the demo, in the order the state holds them. Events of workers that
   ran in the same step are grouped per worker, not sorted by timestamp.
+- `run_id` matches the run's log lines. It is set by `run_objective` (so by the `run` command) and
+  `null` here because the demo invokes the graph directly.
 - Timestamps are UTC, as recorded by the nodes; they and `elapsed_ms` are the only values that
   differ between two demo runs.
 - The file contains what the run's state contains and nothing about the machine: no paths, host
   name, settings or environment variables. Failure messages are the text of the exception that
   was caught, so with a real provider they can name the endpoint that failed.
 - `load_run_trace` raises `UnsupportedRunTraceVersionError` for any `schema_version` other than
-  1 and `MalformedRunTraceError` for a file that is not JSON or does not match the schema
+  2 and `MalformedRunTraceError` for a file that is not JSON or does not match the schema
   (unknown keys included); both derive from `RunTraceError`.
 
 ## Layout
@@ -540,6 +556,7 @@ src/orchestrator/
   state.py                  LangGraph state and reducers
   graph.py                  graph assembly and run config
   cli.py                    python -m orchestrator run "<objective>"
+  observability.py          log context, JSON and text log formats
   timeline.py               plain-text timeline and final report of a run
   demo.py                   deterministic failure demo (python -m orchestrator.demo)
   planning/dependencies.py  plan validation, layers, ready/blocked sets

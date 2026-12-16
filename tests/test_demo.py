@@ -286,7 +286,7 @@ def test_main_with_trace_out_prints_the_same_timeline_and_names_the_file(
     captured = capsys.readouterr()
     assert captured.out == f"{render_timeline(demo_state)}\n\nRun trace written to {path}\n"
     assert captured.err == ""
-    assert load_run_trace(path).schema_version == 1
+    assert load_run_trace(path).schema_version == 2
 
 
 def test_demo_trace_file_has_the_scripted_events_in_order(demo_run_trace: RunTrace) -> None:

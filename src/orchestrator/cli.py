@@ -10,7 +10,7 @@ import asyncio
 import io
 import logging
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Final, TextIO
 
@@ -19,10 +19,16 @@ from pydantic import ValidationError
 
 from orchestrator.config import OrchestratorSettings
 from orchestrator.graph import GraphRun, build_graph, run_objective
+from orchestrator.observability import LogFormat, logging_to
 from orchestrator.providers import OpenAICompatibleModel, ProviderError
 from orchestrator.schema import RunOutcome
 from orchestrator.timeline import render_timeline
 from orchestrator.tracing.export import write_run_trace
+
+logger = logging.getLogger("orchestrator.cli")
+
+type Report = Callable[[int, str], None]
+"""Shows the user one warning or error, given its logging level."""
 
 EXIT_COMPLETE: Final = 0
 EXIT_INCOMPLETE: Final = 1
@@ -52,6 +58,12 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "-v", "--verbose", action="store_true", help="log every agent decision to stderr"
     )
+    run.add_argument(
+        "--log-format",
+        choices=["text", "json"],
+        default="text",
+        help="json writes everything on stderr as one JSON object per line (default: text)",
+    )
     return parser
 
 
@@ -70,20 +82,28 @@ def main(
         # finished run to a UnicodeEncodeError would be worse than an escape sequence.
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="backslashreplace")
-    logging.basicConfig(stream=err, format="%(levelname)s %(name)s: %(message)s")
-    logging.getLogger("orchestrator").setLevel(logging.INFO if args.verbose else logging.WARNING)
-    return _run(args.objective, args.trace_out, out, err, transport)
+    log_format: LogFormat = args.log_format
+
+    def report(level: int, message: str) -> None:
+        if log_format == "json":
+            logger.log(level, message)
+        else:
+            print(f"{logging.getLevelName(level).lower()}: {message}", file=err)
+
+    level = logging.INFO if args.verbose else logging.WARNING
+    with logging_to(err, log_format=log_format, level=level):
+        return _run(args.objective, args.trace_out, out, report, transport)
 
 
 def _run(
     objective: str,
     trace_out: Path | None,
     out: TextIO,
-    err: TextIO,
+    report: Report,
     transport: httpx.AsyncBaseTransport | None,
 ) -> int:
     def refuse(message: str) -> int:
-        print(f"error: {message}", file=err)
+        report(logging.ERROR, message)
         return EXIT_NOT_STARTED
 
     objective = objective.strip()
@@ -108,51 +128,51 @@ def _run(
 
     model = OpenAICompatibleModel.from_settings(settings, transport=transport)
     try:
-        run = asyncio.run(_check_and_run(objective, model, settings, err))
+        run = asyncio.run(_check_and_run(objective, model, settings, report))
     except ProviderError as error:
         return refuse(
             f"the model server at {settings.model_base_url} is not usable: {error}. Start it "
             "(for example Ollama) or check ORCH_MODEL_BASE_URL and ORCH_MODEL_API_KEY."
         )
-    return _report(run, settings, trace_out, out, err)
+    return _finish(run, settings, trace_out, out, report)
 
 
 async def _check_and_run(
-    objective: str, model: OpenAICompatibleModel, settings: OrchestratorSettings, err: TextIO
+    objective: str, model: OpenAICompatibleModel, settings: OrchestratorSettings, report: Report
 ) -> GraphRun:
     """Raises :class:`ProviderError` only from the check; during the run, nodes record them."""
     available = await model.list_models()
     if available is not None and model.name not in available:
         # Only a warning: servers accept names they do not list (aliases, Ollama's ":latest").
-        print(
-            f"warning: the server does not list model {model.name!r}; "
+        report(
+            logging.WARNING,
+            f"the server does not list model {model.name!r}; "
             f"it lists: {', '.join(available) or 'none'}",
-            file=err,
         )
     return await run_objective(build_graph(model, settings), objective, settings)
 
 
-def _report(
+def _finish(
     run: GraphRun,
     settings: OrchestratorSettings,
     trace_out: Path | None,
     out: TextIO,
-    err: TextIO,
+    report: Report,
 ) -> int:
     print(render_timeline(run.state), file=out)
-    report = run.state.get("final_report")
-    complete = report is not None and report.outcome is RunOutcome.COMPLETE
+    final = run.state.get("final_report")
+    complete = final is not None and final.outcome is RunOutcome.COMPLETE
     if not run.finished:
-        print(
-            f"error: the run was stopped after {settings.max_graph_steps} graph steps "
+        report(
+            logging.ERROR,
+            f"the run was stopped after {settings.max_graph_steps} graph steps "
             "(ORCH_MAX_GRAPH_STEPS) before it could write a final report",
-            file=err,
         )
     if trace_out is not None:
         try:
             write_run_trace(run.state, trace_out)
         except OSError as error:
-            print(f"error: could not write the run trace: {error}", file=err)
+            report(logging.ERROR, f"could not write the run trace: {error}")
             return EXIT_INCOMPLETE
         print(f"\nRun trace written to {trace_out}", file=out)
     return EXIT_COMPLETE if complete else EXIT_INCOMPLETE

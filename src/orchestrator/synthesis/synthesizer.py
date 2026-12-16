@@ -28,6 +28,7 @@ from typing import TypedDict
 
 from pydantic import JsonValue, ValidationError
 
+from orchestrator.observability import log_context
 from orchestrator.planning.dependencies import blocked_tasks
 from orchestrator.planning.reassignment import abandon_reason, reassigned_to
 from orchestrator.providers.base import InvalidModelOutputError, Message, Role, StructuredModel
@@ -258,7 +259,8 @@ class SynthesizerNode:
         self.timeout_seconds = timeout_seconds
 
     async def __call__(self, state: OrchestratorState) -> SynthesizerUpdate:
-        return await synthesize(state, model=self.model, timeout_seconds=self.timeout_seconds)
+        with log_context(node=NODE_NAME):
+            return await synthesize(state, model=self.model, timeout_seconds=self.timeout_seconds)
 
 
 def _synthesis_failure(detail: str) -> UnresolvedIssue:
