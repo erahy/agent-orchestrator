@@ -92,6 +92,33 @@ class WorkerOutput(_Model):
     data: dict[str, JsonValue] = Field(default_factory=dict)
 
 
+class ToolCall(_Model):
+    """A request from a worker's model to run one tool."""
+
+    tool: NonEmptyStr
+    arguments: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class WorkerTurn(_Model):
+    """One reply of a worker that may use tools: exactly one of a tool call or the final output.
+
+    Workers whose task has no usable tool ask for a :class:`WorkerOutput` directly (ADR 0010).
+    """
+
+    tool_call: ToolCall | None = Field(
+        default=None, description="Set to run one tool; its result comes back in the next message."
+    )
+    output: WorkerOutput | None = Field(
+        default=None, description="Set when the task is done; ends the attempt."
+    )
+
+    @model_validator(mode="after")
+    def _exactly_one(self) -> Self:
+        if (self.tool_call is None) == (self.output is None):
+            raise ValueError("set exactly one of tool_call or output")
+        return self
+
+
 class WorkerResult(_Model):
     """Accepted structured output of one worker attempt.
 

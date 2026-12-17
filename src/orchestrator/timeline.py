@@ -145,6 +145,20 @@ def _describe(
                 f"why: {detail['error_type']}: {detail.get('message', '')}",
                 f"detected: {_DETECTED_BY[kind]}",
             ]
+        case "tool_called":
+            arguments = json.dumps(detail.get("arguments"), sort_keys=True, ensure_ascii=False)
+            result = json.dumps(detail.get("result"), sort_keys=True, ensure_ascii=False)
+            return f"{task_id} attempt {detail['attempt']} called {detail['tool']}", [
+                f"arguments: {arguments}",
+                f"result: {result}",
+            ]
+        case "tool_failed":
+            outcome = "REFUSED" if detail.get("reason") == "not_allowed" else "FAILED"
+            return (
+                f"{task_id} attempt {detail['attempt']} tool call {detail['tool']} "
+                f"{outcome} ({detail['reason']})",
+                [f"why: {detail.get('message', '')}", "reported back to the model"],
+            )
         case "result_accepted":
             return f"{task_id} attempt {detail['attempt']}: verdict accept", []
         case "result_rejected":

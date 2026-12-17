@@ -36,6 +36,7 @@ from orchestrator.providers.base import StructuredModel
 from orchestrator.state import OrchestratorState
 from orchestrator.synthesis.synthesizer import NODE_NAME as SYNTHESIZER_NODE
 from orchestrator.synthesis.synthesizer import SynthesizerNode
+from orchestrator.tools import ToolRegistry
 from orchestrator.workers.scheduler import NODE_NAME as SCHEDULER_NODE
 from orchestrator.workers.scheduler import SchedulerNode, awaits_reassignment, dispatch_payloads
 from orchestrator.workers.worker import NODE_NAME as WORKER_NODE
@@ -63,6 +64,7 @@ def build_graph(
     worker_model: StructuredModel | None = None,
     judge_model: StructuredModel | None = None,
     synthesizer_model: StructuredModel | None = None,
+    tools: ToolRegistry | None = None,
 ) -> OrchestratorGraph:
     """Compile the orchestration graph.
 
@@ -72,11 +74,15 @@ def build_graph(
     :class:`ScriptedModel`, pass separate keyed worker and judge models
     (``ScriptedModel.keyed(..., key=task_script_key)``) so concurrent calls replay
     deterministically.
+
+    ``tools`` turns tool use on (ADR 0010): the planner may only name these tools, and workers
+    whose task lists one of them can call it, up to ``settings.max_tool_calls`` times per attempt.
+    Without it, tool names stay plain text in the prompts.
     """
     builder = StateGraph(OrchestratorState)
     builder.add_node(
         PLANNER_NODE,
-        PlannerNode(planner_model, max_attempts=settings.planner_max_attempts),
+        PlannerNode(planner_model, max_attempts=settings.planner_max_attempts, tools=tools),
     )
     builder.add_node(
         SCHEDULER_NODE,
@@ -91,6 +97,8 @@ def build_graph(
         WorkerNode(
             planner_model if worker_model is None else worker_model,
             timeout_seconds=settings.worker_timeout_seconds,
+            tools=tools,
+            max_tool_calls=settings.max_tool_calls,
         ),
         input_schema=WorkerInput,
     )

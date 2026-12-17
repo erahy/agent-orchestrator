@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-16 (session 10)
+Last updated: 2026-12-17 (session 11)
 
 ## Objective
 
@@ -39,7 +39,9 @@ src/orchestrator/
                      abandoned task, dependants re-pointed; per-lineage budget helpers
   workers/
     worker.py        worker node: one attempt of one task under asyncio.timeout; exceptions,
-                     timeouts and invalid output become TaskFailure entries (never raised)
+                     timeouts and invalid output become TaskFailure entries (never raised);
+                     with a tool registry, a bounded loop of WorkerTurn replies (tool call or
+                     output), tool problems fed back to the model, tool_called / tool_failed events
     scheduler.py     scheduler node: retry policy (failed attempt or rejected result ->
                      retrying / abandoned within ORCH_MAX_TASK_RETRIES), dispatches ready
                      tasks (with revise feedback), reports blocked and unreviewed tasks
@@ -50,6 +52,10 @@ src/orchestrator/
     synthesizer.py   synthesizer node: accepted results only -> SynthesisOutput from the model;
                      FinalReport (outcome, summary, contributions) with machine-built unresolved
                      issues (planning failed, abandoned, blocked, unreviewed, synthesis failed)
+  tools/
+    base.py        Tool base class (name, description, pydantic input model), ToolRegistry,
+                   ToolError / ToolArgumentsError
+    calculator.py  calculator: ast-based arithmetic, never eval; bounded exponent, int size, length
   providers/
     base.py        StructuredModel protocol (async), InvalidModelOutputError
     scripted.py    ScriptedModel: deterministic replay for tests and demo mode (not an LLM);
@@ -87,11 +93,16 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server) |
-| 14 | Documentation and deployment | Partial (README, ADRs 0001-0009, graph doc; no Docker) |
+| 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, CI on GitHub Actions; no Docker) |
+| – | Worker tools | Done for offline tools (ADR 0010: registry, planner check, bounded tool loop, calculator); no tool with side effects |
 | – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP and a scripted localhost server, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
 
-Delivery schedule position: Week 2 (Core functionality, Dec 10–16). Ahead of plan: judge, retries
+Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Parallel workers and
+structured state, Week 3's items, were done in Week 1; workers can now call tools. Still missing for the
+Definition of done: a verified live provider run and Docker.
+
+Earlier: Week 2 (Core functionality, Dec 10–16). Ahead of plan: judge, retries
 and the synthesizer were scheduled for Weeks 2–4. Still missing for the Definition of done: a verified live provider run, worker tools, Docker.
 
 ## Completed tasks
@@ -154,10 +165,17 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   `run --log-format json`; `run_id` in the state and the run trace (schema version 2); the `run`
   command's logging no longer depends on the host's root logger. 14 new tests, ADR 0009.
 
+- 2026-12-17: GitHub Actions CI (ruff, ruff format, mypy, pytest on Ubuntu with Python 3.12 and 3.14)
+  and `.gitattributes` `eol=lf`; first run green. Worker tools (`orchestrator/tools/`): `Tool`,
+  `ToolRegistry`, `calculator`; `WorkerTurn` / `ToolCall` schemas; bounded tool loop in the worker
+  with refusals, argument errors and tool errors fed back; planner lists the tools and rejects
+  unknown ones (`unknown_tool`); `ORCH_MAX_TOOL_CALLS`; `run` uses the default registry; timeline
+  lines for tool calls. 76 new tests, ADR 0010.
+
 ## Remaining tasks
 
 - A live run against Ollama (or any OpenAI-compatible server) once one is available here.
-- Tool execution for workers, end-to-end tests, Docker.
+- More tools (side-effect tools need an idempotency rule first), end-to-end tests, Docker.
 
 ## Known bugs and limitations
 
@@ -185,7 +203,11 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   plus planner and synthesizer once, so `ORCH_MAX_GRAPH_STEPS=50` allows ~15 rounds; hitting it
   ends the run without synthesis (`run_objective` keeps the state, plain `graph.ainvoke` raises).
 - The `run` command shows no progress without `--verbose`, and Ctrl+C loses the run's state.
-- Tools are passed to workers as names in the prompt only; no tool is executed.
+- Tools run only when the graph is built with a registry (`run` passes the calculator; the demo
+  does not, its `search` / `price_feed` tasks are names only). Replacement tasks from `reassign` are
+  not checked against the registry; a worker only offers tools that are registered. The judge sees
+  the final output, not the tool transcript. Tool results go into the trace verbatim (cut at 500
+  characters). The `WorkerTurn` format has never met a real model.
 - `task_script_key` relies on the first line of worker and judge prompts (`Task id: <id>`).
 - The OpenAI-compatible provider has never been run against a live server (no Ollama or API key
   on this PC). Whether Ollama accepts `response_format: json_schema` is unverified; fall back with
@@ -201,6 +223,11 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-17: `pytest` 419 passed locally (Windows, Python 3.14); `ruff check`, `ruff format --check`,
+`mypy src` (strict, 32 source files) clean; `python -m orchestrator.demo` exits 0. CI on GitHub
+(Ubuntu, Python 3.12 and 3.14) passed on the CI commit; this session's result for the tools commit is
+in ENGINEERING_ROADMAP.md. No live provider run (no model server or key on this PC).
 
 2026-12-16: `pytest` 343 passed; `ruff check`, `ruff format --check`, `mypy src` (strict, 29 source
 files) clean; `python -m orchestrator.demo --trace-out` exits 0 and the graph doc is up to date. No
@@ -265,27 +292,28 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
   generated and a test compares it with the committed doc instead of rewriting it.
 - ADR 0008: the server is checked once before a run and never retried there; a model missing from
   `/models` is a warning; exit 0 only for `complete`; a step-limited run keeps its state.
+- ADR 0010: tools are opt-in per graph; one attempt is a bounded loop of `WorkerTurn` replies under
+  the attempt timeout; refused calls count against `ORCH_MAX_TOOL_CALLS`; tool problems are data
+  for the model, not attempt failures; the planner must stay inside the registry.
 - ADR 0009: log context lives in a context variable set by the nodes, not in provider arguments; the
   run id is part of the state so that the trace can mirror it.
 - langchain-core is declared as a direct dependency because `graph.py` imports `RunnableConfig`.
 
 ## Recommended next tasks
 
-1. Tool execution for workers: today `required_tools` only names tools in the prompt, so a worker
-   cannot do anything a model call cannot.
-2. GitHub Actions CI (ruff, mypy, pytest) on Linux and Windows, with a `.gitattributes` `eol=lf` rule.
-3. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
-   suited to a local CPU model.
-4. Dockerfile for the `run` and demo commands (building it needs Docker, which does not run on this
+1. Show tools in the deterministic failure demo: one task that first asks for a tool it may not use,
+   is refused, then uses the calculator; the timeline then shows a recovered tool problem next to the
+   failure cases.
+2. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
+   suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
+3. Dockerfile for the `run` and demo commands (building it needs Docker, which does not run on this
    PC at the moment).
 
 ## Exact next step
 
-Add `orchestrator/tools/`: a `Tool` protocol (name, description, pydantic input model, async `call`),
-a `ToolRegistry`, and a bounded tool loop in the worker: the model answers either a `WorkerOutput` or
-a tool call, the call is checked against the task's `required_tools` (anything else is refused and
-fed back), the result is appended to the conversation, and the loop ends after
-`ORCH_MAX_TOOL_CALLS`. Tool errors are fed back to the model as data; the attempt timeout covers the
-whole loop. Record `tool_called` / `tool_failed` trace events. Start with one real, offline,
-side-effect-free tool (a calculator over a parsed expression, never `eval`) and validate planned
-tool names against the registry. Write the ADR first: it changes what a worker attempt is.
+Give the demo a tool registry (`default_tools()`). With a registry the planner rejects unregistered
+tools, so drop the made-up `search` / `price_feed` names from the demo plan (they were never executed)
+and add a `budget` task with `required_tools: ["calculator"]` whose keyed script first asks for a tool
+the task does not list (refused, `not_allowed`), then calls the calculator, then returns its output. Update `tests/test_demo.py` (event sequence, timeline lines) and the README demo output from
+a real run. CI runs on Ubuntu only; Windows is the development machine, where every session runs the
+suite.

@@ -18,6 +18,7 @@ class IssueCode(StrEnum):
     UNKNOWN_DEPENDENCY = "unknown_dependency"
     SELF_DEPENDENCY = "self_dependency"
     CYCLE = "cycle"
+    UNKNOWN_TOOL = "unknown_tool"
 
 
 @dataclass(frozen=True, slots=True)

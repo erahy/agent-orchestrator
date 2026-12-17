@@ -23,6 +23,7 @@ from orchestrator.observability import LogFormat, logging_to
 from orchestrator.providers import OpenAICompatibleModel, ProviderError
 from orchestrator.schema import RunOutcome
 from orchestrator.timeline import render_timeline
+from orchestrator.tools import default_tools
 from orchestrator.tracing.export import write_run_trace
 
 logger = logging.getLogger("orchestrator.cli")
@@ -149,7 +150,8 @@ async def _check_and_run(
             f"the server does not list model {model.name!r}; "
             f"it lists: {', '.join(available) or 'none'}",
         )
-    return await run_objective(build_graph(model, settings), objective, settings)
+    graph = build_graph(model, settings, tools=default_tools())
+    return await run_objective(graph, objective, settings)
 
 
 def _finish(

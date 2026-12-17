@@ -44,8 +44,18 @@ yet. Everything marked *planned* below is not implemented.
   its `context_keys`, and, on a revision, the judge's reasons. Each attempt runs under
   `ORCH_WORKER_TIMEOUT_SECONDS`; a provider exception, a timeout or output that fails
   validation becomes a `TaskFailure` (kind, error type, message, attempt) and the task is
-  marked `failed`, never crashing the run. Tool names are passed to the model in the prompt; no
-  tool is executed yet.
+  marked `failed`, never crashing the run.
+- **Worker tools** (`orchestrator.tools`): a `Tool` base class (name, description, Pydantic input
+  model), a `ToolRegistry`, and `calculator`, an offline arithmetic tool that parses the
+  expression with `ast` and never calls `eval` (bounded exponents, integer size and length).
+  With `build_graph(..., tools=default_tools())` (the `run` command does this), the planner sees
+  the registered tools and a plan naming any other tool is rejected and re-asked; a worker whose
+  task lists a registered tool runs a loop of turns: the model returns either a tool call or its
+  final output, at most `ORCH_MAX_TOOL_CALLS` calls (default 5) per attempt, all under the
+  attempt timeout. A forbidden tool, bad arguments or a tool error is reported back to the model,
+  not raised, and every call is a `tool_called` / `tool_failed` trace event shown in the
+  timeline. Without a registry, tool names stay plain text in the prompt (the failure demo runs
+  that way). See [ADR 0010](docs/adr/0010-worker-tools.md).
 - **Judge** (`orchestrator.judge`): runs once after every worker superstep and reviews each new
   result concurrently, each review under `ORCH_JUDGE_TIMEOUT_SECONDS`. The model returns a
   `JudgeOutput` (`accept`, `revise` with reasons, or `retry` with reasons); the orchestrator
@@ -107,7 +117,8 @@ yet. Everything marked *planned* below is not implemented.
 
 ## Planned
 
-- Tool execution for workers (today only the allowed tool names reach the model)
+- More tools; anything with side effects (HTTP, files) needs an idempotency rule first, because
+  a retried attempt calls its tools again
 - A verified live run against a real model (Ollama or a hosted API)
 
 ## Setup
@@ -227,6 +238,7 @@ localhost; no run against Ollama or a hosted API has been made on the developmen
 | `ORCH_MODEL_MAX_RETRIES` | `2` | extra attempts after 429, 5xx or a transport error |
 | `ORCH_MODEL_RETRY_BASE_DELAY_SECONDS` | `1` | first backoff delay, doubled per retry |
 | `ORCH_MODEL_RESPONSE_FORMAT` | `json_schema` | `json_schema`, `json_object` or `none` |
+| `ORCH_MAX_TOOL_CALLS` | `5` | tool calls one worker attempt may request (1-20) |
 
 Example with Ollama (after `ollama pull llama3.1:8b`):
 
@@ -567,7 +579,10 @@ src/orchestrator/
   planning/reassignment.py  reassign node: one replacement task for an abandoned task
   workers/scheduler.py      scheduler node: retry policy, reassignment budget, dispatch ready,
                             report blocked
-  workers/worker.py         worker node: one attempt under a timeout, failures as data
+  workers/worker.py         worker node: one attempt under a timeout (with a bounded tool loop
+                            when the task lists a registered tool), failures as data
+  tools/base.py             Tool, ToolRegistry, ToolError
+  tools/calculator.py       calculator tool: ast-based arithmetic, no eval
   judge/judge.py            judge node: concurrent reviews, verdicts and review failures
   synthesis/synthesizer.py  synthesizer node: final report from accepted results + issues
   providers/base.py         StructuredModel protocol, Message, InvalidModelOutputError

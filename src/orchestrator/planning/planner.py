@@ -5,13 +5,21 @@ passes :func:`validate_plan`. Every rejected attempt is recorded as a :class:`Pl
 and the model is re-asked with the rejection reasons, up to ``max_attempts`` calls in total.
 If no attempt succeeds, the update carries ``plan=None`` and the full failure history; the
 planner never raises for bad model output or provider errors.
+
+With a :class:`~orchestrator.tools.ToolRegistry`, the prompt lists the registered tools and a plan
+that names any other tool is rejected (``unknown_tool``) and re-asked (ADR 0010).
 """
 
 import logging
 from typing import TypedDict
 
 from orchestrator.observability import log_context
-from orchestrator.planning.dependencies import PlanValidationError, validate_plan
+from orchestrator.planning.dependencies import (
+    IssueCode,
+    PlanIssue,
+    PlanValidationError,
+    validate_plan,
+)
 from orchestrator.providers.base import InvalidModelOutputError, Message, Role, StructuredModel
 from orchestrator.schema import (
     Plan,
@@ -21,6 +29,7 @@ from orchestrator.schema import (
     TraceEvent,
 )
 from orchestrator.state import OrchestratorState
+from orchestrator.tools import ToolRegistry
 
 NODE_NAME = "planner"
 
@@ -49,15 +58,46 @@ class PlannerUpdate(TypedDict):
     trace: list[TraceEvent]
 
 
+def check_tools(plan: Plan, tools: ToolRegistry) -> None:
+    """Raise :class:`PlanValidationError` if a task names a tool that is not registered."""
+    available = ", ".join(tools.names) or "none"
+    issues = [
+        PlanIssue(
+            IssueCode.UNKNOWN_TOOL,
+            f"task '{task.id}' requires unknown tool '{name}' (available: {available})",
+            (task.id,),
+        )
+        for task in plan.tasks
+        for name in task.required_tools
+        if name not in tools
+    ]
+    if issues:
+        raise PlanValidationError(issues)
+
+
+def planner_request(objective: str, tools: ToolRegistry | None = None) -> str:
+    if tools is None:
+        return f"Objective:\n{objective}"
+    listing = tools.describe() if len(tools) else "none"
+    return (
+        f"Objective:\n{objective}\n\n"
+        f"Tools workers can call (list them in required_tools only where needed):\n{listing}"
+    )
+
+
 async def plan_objective(
-    objective: str, *, model: StructuredModel, max_attempts: int
+    objective: str,
+    *,
+    model: StructuredModel,
+    max_attempts: int,
+    tools: ToolRegistry | None = None,
 ) -> PlannerUpdate:
     if max_attempts < 1:
         raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
 
     messages = [
         Message(role=Role.SYSTEM, content=PLANNER_SYSTEM_PROMPT),
-        Message(role=Role.USER, content=f"Objective:\n{objective}"),
+        Message(role=Role.USER, content=planner_request(objective, tools)),
     ]
     failures: list[PlannerFailure] = []
     trace = [
@@ -91,6 +131,8 @@ async def plan_objective(
         else:
             try:
                 validate_plan(plan)
+                if tools is not None:
+                    check_tools(plan, tools)
             except PlanValidationError as error:
                 failure = PlannerFailure(
                     attempt=attempt,
@@ -151,16 +193,22 @@ async def plan_objective(
 class PlannerNode:
     """LangGraph node wrapping :func:`plan_objective` with an injected model."""
 
-    def __init__(self, model: StructuredModel, *, max_attempts: int) -> None:
+    def __init__(
+        self, model: StructuredModel, *, max_attempts: int, tools: ToolRegistry | None = None
+    ) -> None:
         if max_attempts < 1:
             raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
         self.model = model
         self.max_attempts = max_attempts
+        self.tools = tools
 
     async def __call__(self, state: OrchestratorState) -> PlannerUpdate:
         with log_context(node=NODE_NAME):
             return await plan_objective(
-                state["objective"], model=self.model, max_attempts=self.max_attempts
+                state["objective"],
+                model=self.model,
+                max_attempts=self.max_attempts,
+                tools=self.tools,
             )
 
 

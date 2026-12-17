@@ -70,6 +70,15 @@ class OrchestratorSettings(BaseSettings):
             "abandoned (counted along the whole line of replacements); 0 disables reassignment."
         ),
     )
+    max_tool_calls: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        description=(
+            "Tool calls one worker attempt may request (refused ones included); the next request "
+            "then asks for the final output."
+        ),
+    )
     model_provider: ModelProviderName = Field(
         default="scripted",
         description="Which StructuredModel implementation to use.",
