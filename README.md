@@ -1,5 +1,7 @@
 # agent-orchestrator
 
+[![CI](https://github.com/erahy/agent-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/erahy/agent-orchestrator/actions/workflows/ci.yml)
+
 Multi-agent orchestration on [LangGraph](https://github.com/langchain-ai/langgraph): a planner
 breaks an objective into dependent tasks, workers run them in parallel, a judge checks each
 result, failed work is retried within fixed bounds, and a synthesizer reports accepted outputs
@@ -110,7 +112,8 @@ yet. Everything marked *planned* below is not implemented.
 
 ## Setup
 
-Requires Python 3.12+ (developed on 3.14). From the repository root on Windows:
+Requires Python 3.12+ (developed on 3.14; CI runs the checks below on Ubuntu with 3.12 and 3.14).
+From the repository root on Windows:
 
 ```powershell
 python -m venv .venv
