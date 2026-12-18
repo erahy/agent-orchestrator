@@ -11,6 +11,7 @@ from orchestrator.demo import demo_settings, main, run_demo
 from orchestrator.schema import FailureKind, RunOutcome, TaskStatus, Verdict
 from orchestrator.state import OrchestratorState
 from orchestrator.timeline import ordered_trace, render_timeline
+from orchestrator.tools import default_tools
 from orchestrator.tracing import RunTrace, load_run_trace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -60,9 +61,15 @@ def test_trace_is_the_scripted_sequence_of_events(demo_state: OrchestratorState)
         ("scheduler", "task_abandoned", "prices"),
         ("reassign", "task_reassigned", "prices"),
         ("scheduler", "task_dispatched", "quotes"),
+        ("scheduler", "task_dispatched", "budget"),
         ("worker", "attempt_started", "quotes"),
         ("worker", "attempt_succeeded", "quotes"),
+        ("worker", "attempt_started", "budget"),
+        ("worker", "tool_failed", "budget"),
+        ("worker", "tool_called", "budget"),
+        ("worker", "attempt_succeeded", "budget"),
         ("judge", "result_accepted", "quotes"),
+        ("judge", "result_accepted", "budget"),
         ("scheduler", "task_dispatched", "compare"),
         ("worker", "attempt_started", "compare"),
         ("worker", "attempt_succeeded", "compare"),
@@ -116,17 +123,20 @@ def test_final_statuses_results_and_verdicts(demo_state: OrchestratorState) -> N
         "prices": TaskStatus.ABANDONED,
         "quotes": TaskStatus.SUCCEEDED,
         "figures": TaskStatus.SUCCEEDED,
+        "budget": TaskStatus.SUCCEEDED,
         "compare": TaskStatus.SUCCEEDED,
     }
     assert {task_id: r.attempt for task_id, r in demo_state["results"].items()} == {
         "sources": 2,
         "figures": 3,
+        "budget": 1,
         "quotes": 1,
         "compare": 1,
     }
     assert {task_id: (v.attempt, v.decision) for task_id, v in demo_state["verdicts"].items()} == {
         "sources": (2, Verdict.ACCEPT),
         "figures": (3, Verdict.ACCEPT),
+        "budget": (1, Verdict.ACCEPT),
         "quotes": (1, Verdict.ACCEPT),
         "compare": (1, Verdict.ACCEPT),
     }
@@ -150,7 +160,14 @@ def test_prices_is_reassigned_and_compare_runs_on_the_replacement(
 ) -> None:
     plan = demo_state["plan"]
     assert plan is not None
-    assert [task.id for task in plan.tasks] == ["sources", "prices", "quotes", "figures", "compare"]
+    assert [task.id for task in plan.tasks] == [
+        "sources",
+        "prices",
+        "quotes",
+        "figures",
+        "budget",
+        "compare",
+    ]
     assert plan.tasks[-1].depends_on == ("figures", "quotes")
     [reassigned] = [e for e in demo_state["trace"] if e.event == "task_reassigned"]
     assert reassigned.detail == {
@@ -168,12 +185,61 @@ def test_prices_is_reassigned_and_compare_runs_on_the_replacement(
     assert compare_start.detail["upstream"] == ["quotes", "figures"]
 
 
+def test_plan_names_only_registered_tools(demo_state: OrchestratorState) -> None:
+    plan = demo_state["plan"]
+    assert plan is not None
+    tools = default_tools()
+    assert {name for task in plan.tasks for name in task.required_tools} == {"calculator"}
+    assert all(name in tools for task in plan.tasks for name in task.required_tools)
+
+
+def test_budget_is_refused_a_tool_then_calls_the_calculator(
+    demo_state: OrchestratorState,
+) -> None:
+    budget = [e for e in demo_state["trace"] if e.task_id == "budget" and e.node == "worker"]
+    assert [e.event for e in budget] == [
+        "attempt_started",
+        "tool_failed",
+        "tool_called",
+        "attempt_succeeded",
+    ]
+    started, refused, called, _ = budget
+    assert started.detail["tools"] == ["calculator"]
+    assert started.detail["usable_tools"] == ["calculator"]
+    assert started.detail["upstream"] == ["figures"]
+    assert refused.detail == {
+        "attempt": 1,
+        "call": 1,
+        "tool": "search",
+        "arguments": {"query": "BEG heat-pump subsidy cap 2026"},
+        "reason": "not_allowed",
+        "message": "'search' is not allowed for this task; allowed: calculator",
+    }
+    assert called.detail == {
+        "attempt": 1,
+        "call": 2,
+        "tool": "calculator",
+        "arguments": {"expression": "27500 * (100 - 50) / 100"},
+        "result": {"value": 13750.0},
+    }
+    result = demo_state["results"]["budget"]
+    assert result.data is not None
+    assert result.data["net_price_eur"] == called.detail["result"]["value"]  # type: ignore[index]
+    assert not [f for f in demo_state["task_failures"] if f.task_id == "budget"]
+
+
 def test_final_report(demo_state: OrchestratorState) -> None:
     report = demo_state["final_report"]
     assert report is not None
     assert report.outcome == "complete"
-    assert report.accepted == ("sources", "quotes", "figures", "compare")
-    assert [c.task_id for c in report.contributions] == ["sources", "figures", "quotes", "compare"]
+    assert report.accepted == ("sources", "quotes", "figures", "budget", "compare")
+    assert [c.task_id for c in report.contributions] == [
+        "sources",
+        "figures",
+        "budget",
+        "quotes",
+        "compare",
+    ]
     assert report.unresolved == ()
     [reassignment] = report.reassignments
     assert (reassignment.abandoned_id, reassignment.replacement_id) == ("prices", "quotes")
@@ -207,12 +273,21 @@ def test_timeline_states_the_key_facts(demo_state: OrchestratorState) -> None:
         "new task: Collect installer quotes (depends on none)",
         "re-pointed to quotes: compare",
         "dispatch quotes attempt 1  [pending -> running]",
+        "dispatch budget attempt 1  [pending -> running]",
+        "budget attempt 1 tool call search REFUSED (not_allowed)",
+        "why: 'search' is not allowed for this task; allowed: calculator",
+        "reported back to the model",
+        "budget attempt 1 called calculator",
+        'arguments: {"expression": "27500 * (100 - 50) / 100"}',
+        'result: {"value": 13750.0}',
+        "budget attempt 1 returned a valid result  [running -> succeeded]",
         "quotes attempt 1: verdict accept",
+        "budget attempt 1: verdict accept",
         "dispatch compare attempt 1  [pending -> running]",
         "compare attempt 1: verdict accept",
         "abandoned: prices (reassigned to quotes)",
         "outcome:  complete",
-        "accepted: sources, quotes, figures, compare",
+        "accepted: sources, quotes, figures, budget, compare",
         "reassignments:",
         "prices    replaced by quotes",
         "unresolved issues: none",
@@ -329,6 +404,13 @@ def test_demo_trace_file_has_the_scripted_events_in_order(demo_run_trace: RunTra
         ("attempt_succeeded", 3),
         ("result_accepted", 3),
     ]
+    assert events("budget") == [
+        ("task_dispatched", 1),
+        ("tool_failed", 1),
+        ("tool_called", 1),
+        ("attempt_succeeded", 1),
+        ("result_accepted", 1),
+    ]
     for task_id in ("quotes", "compare"):
         assert events(task_id) == [
             ("task_dispatched", 1),
@@ -343,7 +425,7 @@ def test_demo_trace_file_has_the_scripted_events_in_order(demo_run_trace: RunTra
         ("scheduler", "run_finished"),
         ("synthesizer", "run_synthesized"),
     ]
-    assert len(demo_run_trace.trace) == 46
+    assert len(demo_run_trace.trace) == 52
 
 
 def test_demo_trace_file_records_the_failure_the_timeouts_and_the_invalid_output(
@@ -389,6 +471,7 @@ def test_demo_trace_file_records_the_reassignment(demo_run_trace: RunTrace) -> N
         "prices",
         "quotes",
         "figures",
+        "budget",
         "compare",
     ]
     assert demo_run_trace.plan.tasks[-1].depends_on == ("figures", "quotes")
@@ -397,6 +480,7 @@ def test_demo_trace_file_records_the_reassignment(demo_run_trace: RunTrace) -> N
         "prices": TaskStatus.ABANDONED,
         "quotes": TaskStatus.SUCCEEDED,
         "figures": TaskStatus.SUCCEEDED,
+        "budget": TaskStatus.SUCCEEDED,
         "compare": TaskStatus.SUCCEEDED,
     }
 
@@ -406,6 +490,7 @@ def test_demo_trace_file_records_the_verdicts(demo_run_trace: RunTrace) -> None:
     assert latest == {
         "sources": (2, Verdict.ACCEPT),
         "figures": (3, Verdict.ACCEPT),
+        "budget": (1, Verdict.ACCEPT),
         "quotes": (1, Verdict.ACCEPT),
         "compare": (1, Verdict.ACCEPT),
     }
@@ -424,7 +509,7 @@ def test_demo_trace_file_records_the_final_report(demo_run_trace: RunTrace) -> N
     report = demo_run_trace.final_report
     assert report is not None
     assert report.outcome is RunOutcome.COMPLETE
-    assert report.accepted == ("sources", "quotes", "figures", "compare")
+    assert report.accepted == ("sources", "quotes", "figures", "budget", "compare")
     assert report.unresolved == ()
     assert report.reassignments == demo_run_trace.reassignments
     assert report.summary is not None
@@ -433,6 +518,7 @@ def test_demo_trace_file_records_the_final_report(demo_run_trace: RunTrace) -> N
     assert {task_id: r.attempt for task_id, r in demo_run_trace.results.items()} == {
         "sources": 2,
         "figures": 3,
+        "budget": 1,
         "quotes": 1,
         "compare": 1,
     }

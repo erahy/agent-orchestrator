@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-17 (session 11)
+Last updated: 2026-12-18 (session 13)
 
 ## Objective
 
@@ -26,7 +26,8 @@ src/orchestrator/
   observability.py log_context (run id, node, task id, attempt in a context variable), JSON and
                    text formatters, logging_to(stream)
   timeline.py      render_timeline(state): plain text from the plan, trace and FinalReport
-  demo.py          python -m orchestrator.demo: scripted four-task failure run, run_demo()
+  demo.py          python -m orchestrator.demo: scripted five-task failure run with the
+                   calculator registry (refused tool call, then a calculator call), run_demo()
   graph.py         build_graph(): START -> planner -> scheduler -(Send per ready task)-> worker
                    -> judge -> scheduler ... -> synthesizer -> END; scheduler -> reassign
                    -> scheduler when an abandoned task awaits a replacement; run_config() sets
@@ -89,12 +90,12 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 7 | Judge node | Done (concurrent reviews, per-review timeout, review failures kept as data) |
 | 8 | Conditional graph routing | Done (accept / revise / retry / abandon in the scheduler; scheduler -> synthesizer when nothing is ready) |
 | 9 | Retry and recovery mechanisms | Done (planner re-ask; bounded task retries for failures and rejections; planner reassignment of abandoned tasks bounded per lineage, ADR 0006) |
-| 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon -> reassign -> recovered dependant) |
+| 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon -> reassign -> recovered dependant, refused tool call -> calculator call) |
 | 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server) |
 | 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, CI on GitHub Actions; no Docker) |
-| – | Worker tools | Done for offline tools (ADR 0010: registry, planner check, bounded tool loop, calculator); no tool with side effects |
+| – | Worker tools | Done for offline tools (ADR 0010: registry, planner check, bounded tool loop, calculator; shown in the failure demo); no tool with side effects |
 | – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP and a scripted localhost server, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
 
@@ -172,10 +173,21 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   unknown ones (`unknown_tool`); `ORCH_MAX_TOOL_CALLS`; `run` uses the default registry; timeline
   lines for tool calls. 76 new tests, ADR 0010.
 
+- 2026-12-17 (session 12): the failure demo runs with `default_tools()`. The made-up `search` /
+  `price_feed` tool names are gone from the plan and the `quotes` replacement (they were never
+  executed, and the planner now rejects unregistered tools). New `budget` task (`calculator`,
+  depends on `figures`): its keyed script asks for `search` (refused, `not_allowed`, reported back
+  to the model), then calls the calculator (`27500 * (100 - 50) / 100` -> 13750.0), then returns
+  the price after subsidy; the judge accepts it and the synthesis lists it. Trace grows from 46 to
+  52 events. `tests/test_demo.py` updated (event sequence, timeline lines, statuses, final report,
+  trace file) plus 2 new tests (plan names only registered tools; budget's tool events in detail).
+  README demo output and run-trace excerpt replaced with a real run.
+
 ## Remaining tasks
 
 - A live run against Ollama (or any OpenAI-compatible server) once one is available here.
-- More tools (side-effect tools need an idempotency rule first), end-to-end tests, Docker.
+- Docker packaging (Dockerfile for `run` and the demo).
+- More tools (side-effect tools need an idempotency rule first), more end-to-end tests.
 
 ## Known bugs and limitations
 
@@ -203,8 +215,10 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   plus planner and synthesizer once, so `ORCH_MAX_GRAPH_STEPS=50` allows ~15 rounds; hitting it
   ends the run without synthesis (`run_objective` keeps the state, plain `graph.ainvoke` raises).
 - The `run` command shows no progress without `--verbose`, and Ctrl+C loses the run's state.
-- Tools run only when the graph is built with a registry (`run` passes the calculator; the demo
-  does not, its `search` / `price_feed` tasks are names only). Replacement tasks from `reassign` are
+- Tools run only when the graph is built with a registry (`run` and the demo pass the
+  calculator). ADR 0010 still says the demo runs without a registry (kept as a historical
+  record). The demo's tool loop is scripted, so it shows the loop and the timeline, not how a
+  model uses the tool. Replacement tasks from `reassign` are
   not checked against the registry; a worker only offers tools that are registered. The judge sees
   the final output, not the tool transcript. Tool results go into the trace verbatim (cut at 500
   characters). The `WorkerTurn` format has never met a real model.
@@ -223,6 +237,16 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-18 (session 13): the demo-tools change (written in the 2026-12-17 evening session, which
+ended before committing; reviewed, re-checked and committed on 2026-12-18) with two README fixes (a
+local temp path removed from the demo output, line wrapping). `pytest` 421 passed, `ruff check`,
+`ruff format --check`, `mypy src` (32 source files) clean, `python -m orchestrator.demo` exits 0 and
+its timeline matches the README line for line.
+
+2026-12-17 (session 12): `pytest` 421 passed locally (Windows, Python 3.14); `ruff check`,
+`ruff format --check`, `mypy src` (strict, 32 source files) clean; `python -m orchestrator.demo`
+exits 0 and its output is the README's. Not yet run in CI (uncommitted).
 
 2026-12-17: `pytest` 419 passed locally (Windows, Python 3.14); `ruff check`, `ruff format --check`,
 `mypy src` (strict, 32 source files) clean; `python -m orchestrator.demo` exits 0. CI on GitHub
@@ -301,19 +325,20 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 ## Recommended next tasks
 
-1. Show tools in the deterministic failure demo: one task that first asks for a tool it may not use,
-   is refused, then uses the calculator; the timeline then shows a recovered tool problem next to the
-   failure cases.
+1. Dockerfile for the `run` and demo commands, built and smoke-tested locally (Docker Desktop runs
+   on this PC when the user has it open) and in CI.
 2. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-3. Dockerfile for the `run` and demo commands (building it needs Docker, which does not run on this
-   PC at the moment).
+3. A second offline tool, so a worker has to choose between two tools (for example a read-only
+   lookup over data passed in the task).
 
 ## Exact next step
 
-Give the demo a tool registry (`default_tools()`). With a registry the planner rejects unregistered
-tools, so drop the made-up `search` / `price_feed` names from the demo plan (they were never executed)
-and add a `budget` task with `required_tools: ["calculator"]` whose keyed script first asks for a tool
-the task does not list (refused, `not_allowed`), then calls the calculator, then returns its output. Update `tests/test_demo.py` (event sequence, timeline lines) and the README demo output from
-a real run. CI runs on Ubuntu only; Windows is the development machine, where every session runs the
-suite.
+Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install .` from the repo, no dev
+dependencies, default command `python -m orchestrator.demo`) and a `.dockerignore` (`.venv`,
+caches, `run.json`). Add a CI job that builds the image and runs the demo in it, failing if the
+exit code is not 0 or the output lacks `outcome:  complete`; document `docker build` /
+`docker run` for the demo and for `run` (with `ORCH_MODEL_BASE_URL` pointing at the host's
+Ollama) in the README. Build and run it locally when Docker Desktop is up (never restart Docker or
+touch other container stacks on this PC), and let the CI job verify it on every push. CI runs on Ubuntu only; Windows is the development machine,
+where every session runs the suite.

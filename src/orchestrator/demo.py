@@ -1,7 +1,9 @@
 """Deterministic failure demo: ``python -m orchestrator.demo``.
 
 Every model here is a :class:`ScriptedModel` (deterministic replay, not an LLM) and nothing goes
-over the network. The four-task plan is scripted so that, in one run:
+over the network. The graph gets the built-in tool registry
+(:func:`orchestrator.tools.default_tools`, only the offline calculator), so the planner may only
+name registered tools. The five-task plan is scripted so that, in one run:
 
 - ``sources`` raises an exception on attempt 1, succeeds on attempt 2 and is accepted;
 - ``prices`` exceeds the per-attempt timeout on every attempt and is abandoned; the planner
@@ -9,6 +11,10 @@ over the network. The four-task plan is scripted so that, in one run:
   accepted;
 - ``figures`` returns schema-invalid output, then a result the judge asks to revise, then a
   revised result the judge accepts;
+- ``budget`` reads the accepted ``figures`` result and runs as a tool loop: it first asks for a
+  tool its task does not list (refused, ``not_allowed``, and reported back to the model), then
+  calls the calculator, then returns output built on the calculator's result, which the judge
+  accepts;
 - ``compare`` depended on ``prices``; it is re-pointed to ``quotes`` and runs once that result is
   accepted.
 
@@ -32,6 +38,7 @@ from orchestrator.graph import build_graph, run_config
 from orchestrator.providers import Delayed, ScriptedModel, ScriptedResponse
 from orchestrator.state import OrchestratorState
 from orchestrator.timeline import render_timeline
+from orchestrator.tools import default_tools
 from orchestrator.tracing.export import write_run_trace
 from orchestrator.workers import task_script_key
 
@@ -44,18 +51,25 @@ DEMO_PLAN: Final[dict[str, JsonValue]] = {
             "id": "sources",
             "title": "Collect sources",
             "instructions": "List recent public reports on German heat-pump prices.",
-            "required_tools": ["search"],
         },
         {
             "id": "prices",
             "title": "Fetch installer price data",
             "instructions": "Fetch current installed prices from the installer price feed.",
-            "required_tools": ["price_feed"],
         },
         {
             "id": "figures",
             "title": "Extract key figures",
             "instructions": "Extract average installed price and subsidy rate from the reports.",
+        },
+        {
+            "id": "budget",
+            "title": "Compute the net price after subsidy",
+            "instructions": (
+                "Compute the average installed price after the subsidy from the extracted figures."
+            ),
+            "required_tools": ["calculator"],
+            "depends_on": ["figures"],
         },
         {
             "id": "compare",
@@ -73,7 +87,6 @@ DEMO_REPLACEMENT: Final[dict[str, JsonValue]] = {
         "Collect published 2026 installed-price quotes from installer websites instead of the "
         "price feed, and report their median."
     ),
-    "required_tools": ["search"],
 }
 """The planner's reply when asked to replace the abandoned ``prices`` task."""
 
@@ -106,6 +119,25 @@ WORKER_SCRIPTS: Final[dict[str, list[ScriptedResponse]]] = {
             },
         },
     ],
+    "budget": [
+        {"tool_call": {"tool": "search", "arguments": {"query": "BEG heat-pump subsidy cap 2026"}}},
+        {
+            "tool_call": {
+                "tool": "calculator",
+                "arguments": {"expression": "27500 * (100 - 50) / 100"},
+            }
+        },
+        {
+            "output": {
+                "summary": "Average installed price after the 50% subsidy: EUR 13,750",
+                "data": {
+                    "average_price_eur": 27500,
+                    "subsidy_rate_percent": 50,
+                    "net_price_eur": 13750,
+                },
+            }
+        },
+    ],
     "quotes": [
         {
             "summary": "12 installer quotes for 2026, median installed price EUR 29,000",
@@ -133,6 +165,7 @@ JUDGE_SCRIPTS: Final[dict[str, list[ScriptedResponse]]] = {
         },
         {"decision": "accept"},
     ],
+    "budget": [{"decision": "accept"}],
     "quotes": [{"decision": "accept"}],
     "compare": [{"decision": "accept"}],
 }
@@ -140,12 +173,13 @@ JUDGE_SCRIPTS: Final[dict[str, list[ScriptedResponse]]] = {
 SYNTHESIS: Final[dict[str, JsonValue]] = {
     "summary": (
         "Two 2026 reports put the average installed heat-pump price at EUR 27,500, with up to "
-        "50% covered by the federal subsidy; current installer quotes are 5.5% higher (median "
-        "EUR 29,000)."
+        "50% covered by the federal subsidy (EUR 13,750 after subsidy); current installer quotes "
+        "are 5.5% higher (median EUR 29,000)."
     ),
     "contributions": [
         {"task_id": "sources", "used_for": "the reports the figures come from"},
         {"task_id": "figures", "used_for": "average price and subsidy rate"},
+        {"task_id": "budget", "used_for": "price after subsidy"},
         {"task_id": "quotes", "used_for": "current market price"},
         {"task_id": "compare", "used_for": "reported versus quoted price"},
     ],
@@ -171,7 +205,7 @@ def demo_settings(
 
 
 async def run_demo(*, worker_timeout_seconds: float = WORKER_TIMEOUT_SECONDS) -> OrchestratorState:
-    """Run the scripted four-task plan and return the final graph state."""
+    """Run the scripted five-task plan and return the final graph state."""
     settings = demo_settings(worker_timeout_seconds=worker_timeout_seconds)
     graph = build_graph(
         ScriptedModel([DEMO_PLAN, DEMO_REPLACEMENT], name="planner"),
@@ -179,6 +213,7 @@ async def run_demo(*, worker_timeout_seconds: float = WORKER_TIMEOUT_SECONDS) ->
         worker_model=ScriptedModel.keyed(WORKER_SCRIPTS, key=task_script_key, name="workers"),
         judge_model=ScriptedModel.keyed(JUDGE_SCRIPTS, key=task_script_key, name="judge"),
         synthesizer_model=ScriptedModel([SYNTHESIS], name="synthesizer"),
+        tools=default_tools(),
     )
     final = await graph.ainvoke({"objective": OBJECTIVE}, config=run_config(settings))
     return cast(OrchestratorState, final)

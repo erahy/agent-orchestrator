@@ -8,10 +8,10 @@ result, failed work is retried within fixed bounds, and a synthesizer reports ac
 alongside unresolved issues.
 
 **Status: early.** The planner, parallel workers, judge, bounded retries, planner reassignment of
-abandoned tasks and the final synthesizer run end to end with deterministic scripted models, and
-`python -m orchestrator.demo` shows failure handling step by step. An OpenAI-compatible HTTP
-provider exists and is tested against a mocked endpoint only; no live model run has been verified
-yet. Everything marked *planned* below is not implemented.
+abandoned tasks, worker tool calls and the final synthesizer run end to end with deterministic
+scripted models, and `python -m orchestrator.demo` shows failure handling step by step. An
+OpenAI-compatible HTTP provider exists and is tested against a mocked endpoint only; no live model
+run has been verified yet. Everything marked *planned* below is not implemented.
 
 ## What exists today
 
@@ -54,8 +54,8 @@ yet. Everything marked *planned* below is not implemented.
   final output, at most `ORCH_MAX_TOOL_CALLS` calls (default 5) per attempt, all under the
   attempt timeout. A forbidden tool, bad arguments or a tool error is reported back to the model,
   not raised, and every call is a `tool_called` / `tool_failed` trace event shown in the
-  timeline. Without a registry, tool names stay plain text in the prompt (the failure demo runs
-  that way). See [ADR 0010](docs/adr/0010-worker-tools.md).
+  timeline. Without a registry, tool names stay plain text in the prompt. The failure demo runs
+  with `default_tools()`. See [ADR 0010](docs/adr/0010-worker-tools.md).
 - **Judge** (`orchestrator.judge`): runs once after every worker superstep and reviews each new
   result concurrently, each review under `ORCH_JUDGE_TIMEOUT_SECONDS`. The model returns a
   `JudgeOutput` (`accept`, `revise` with reasons, or `retry` with reasons); the orchestrator
@@ -302,9 +302,10 @@ bad key) fails at once with `ProviderRequestError`. The API key is never logged.
 .venv\Scripts\python -m orchestrator.demo
 ```
 
-Runs a four-task plan (five tasks after the reassignment) with scripted models (no LLM, no
-network, no randomness; about two seconds including interpreter start-up) and prints a timeline
-built from the run's trace, then the final report:
+Runs a five-task plan (six tasks after the reassignment) with scripted models (no LLM, no
+network, no randomness; about two seconds including interpreter start-up) and the built-in tool
+registry (`default_tools()`, the calculator), and prints a timeline built from the run's trace,
+then the final report:
 
 - `sources` raises `ConnectionError` on attempt 1, succeeds on attempt 2 and is accepted;
 - `prices` exceeds the 0.2 s per-attempt timeout on all three attempts and is abandoned; the
@@ -312,18 +313,23 @@ built from the run's trace, then the final report:
   and is accepted;
 - `figures` returns schema-invalid output, then a result the judge asks to revise, then a revised
   result the judge accepts;
+- `budget` (allowed tool: `calculator`) reads the accepted `figures` result, asks for `search`,
+  which its task does not list (refused as `not_allowed` and reported back to the model), then
+  calls the calculator and returns the price after subsidy from its result, which the judge
+  accepts;
 - `compare` depended on `prices`; it is re-pointed to `quotes` and runs once `quotes` is
   accepted, so the run ends `complete` with the reassignment listed in the report.
 
 Settings are fixed in code (`demo_settings()`), so `ORCH_*` variables and `.env` do not change
 the run. Each failure line says what failed and why (error type and message), how it was
 detected, and the status change; the scheduler lines show the retry decision and its cause, and
-the judge lines the verdict on each recovered result, and the `reassign` line the replacement and
-the re-pointed tasks. The actual output, after the plan listing:
+the judge lines the verdict on each recovered result, the `reassign` line the replacement and
+the re-pointed tasks, and the tool lines each call with its arguments and result or the reason it
+was refused. The actual output, after the plan listing:
 
 ```text
 Timeline
-  planner     plan accepted on attempt 1: sources, prices, figures, compare
+  planner     plan accepted on attempt 1: sources, prices, figures, budget, compare
 
   scheduler   dispatch sources attempt 1  [pending -> running]
   scheduler   dispatch prices attempt 1  [pending -> running]
@@ -383,28 +389,39 @@ Timeline
               re-pointed to quotes: compare
 
   scheduler   dispatch quotes attempt 1  [pending -> running]
+  scheduler   dispatch budget attempt 1  [pending -> running]
   worker      quotes attempt 1 returned a valid result  [running -> succeeded]
+  worker      budget attempt 1 tool call search REFUSED (not_allowed)
+              why: 'search' is not allowed for this task; allowed: calculator
+              reported back to the model
+  worker      budget attempt 1 called calculator
+              arguments: {"expression": "27500 * (100 - 50) / 100"}
+              result: {"value": 13750.0}
+  worker      budget attempt 1 returned a valid result  [running -> succeeded]
   judge       quotes attempt 1: verdict accept
+  judge       budget attempt 1: verdict accept
 
   scheduler   dispatch compare attempt 1  [pending -> running]
   worker      compare attempt 1 returned a valid result  [running -> succeeded]
   judge       compare attempt 1: verdict accept
 
   scheduler   nothing left to dispatch, run finished
-              succeeded: sources, quotes, figures, compare
+              succeeded: sources, quotes, figures, budget, compare
               abandoned: prices (reassigned to quotes)
 
-  synthesizer final report built: outcome complete, accepted sources, quotes, figures, compare
+  synthesizer final report built: outcome complete, accepted sources, quotes, figures, budget,
+              compare
 
 Final report
   outcome:  complete
-  accepted: sources, quotes, figures, compare
+  accepted: sources, quotes, figures, budget, compare
   summary:  Two 2026 reports put the average installed heat-pump price at EUR 27,500, with up to 50%
-            covered by the federal subsidy; current installer quotes are 5.5% higher (median EUR
-            29,000).
+            covered by the federal subsidy (EUR 13,750 after subsidy); current installer quotes are
+            5.5% higher (median EUR 29,000).
   contributions:
     sources   the reports the figures come from
     figures   average price and subsidy rate
+    budget    price after subsidy
     quotes    current market price
     compare   reported versus quoted price
   reassignments:
@@ -439,12 +456,12 @@ print([(f.task_id, f.attempt, f.kind.value) for f in run.task_failures if f.kind
 ```
 
 The file has one key per key of the graph state plus `schema_version`. This is the demo's file
-(837 lines), shortened: `...` marks entries left out, everything shown is as written.
+(954 lines), shortened: `...` marks entries left out, everything shown is as written.
 
 ```json
 {
   "final_report": {
-    "accepted": ["sources", "quotes", "figures", "compare"],
+    "accepted": ["sources", "quotes", "figures", "budget", "compare"],
     "contributions": [{"task_id": "sources", "used_for": "the reports the figures come from"}, ...],
     "objective": "Brief on residential heat-pump prices in Germany for 2026",
     "outcome": "complete",
@@ -459,11 +476,11 @@ The file has one key per key of the graph state plus `schema_version`. This is t
       ...,
       {
         "context_keys": [],
-        "depends_on": [],
-        "id": "quotes",
-        "instructions": "Collect published 2026 installed-price quotes from installer websites instead of the price feed, and report their median.",
-        "required_tools": ["search"],
-        "title": "Collect installer quotes"
+        "depends_on": ["figures"],
+        "id": "budget",
+        "instructions": "Compute the average installed price after the subsidy from the extracted figures.",
+        "required_tools": ["calculator"],
+        "title": "Compute the net price after subsidy"
       },
       ...
     ]
@@ -476,7 +493,7 @@ The file has one key per key of the graph state plus `schema_version`. This is t
       "origin_id": "prices",
       "reason": "attempt 3 failed (timeout, TimeoutError): no response within 0.2s",
       "replacement_id": "quotes",
-      "timestamp": "2026-12-14T08:49:33.704383Z"
+      "timestamp": "2026-12-17T15:14:00.152651Z"
     }
   ],
   "results": {
@@ -498,11 +515,12 @@ The file has one key per key of the graph state plus `schema_version`. This is t
       "kind": "exception",
       "message": "search service reset the connection",
       "task_id": "sources",
-      "timestamp": "2026-12-14T08:49:33.071505Z"
+      "timestamp": "2026-12-17T15:13:59.533101Z"
     },
     ...
   ],
   "task_status": {
+    "budget": "succeeded",
     "compare": "succeeded",
     "figures": "succeeded",
     "prices": "abandoned",
@@ -512,11 +530,11 @@ The file has one key per key of the graph state plus `schema_version`. This is t
   "trace": [
     ...,
     {
-      "detail": {"attempt": 3, "elapsed_ms": 213, "error_type": "TimeoutError", "kind": "timeout", "message": "no response within 0.2s"},
+      "detail": {"attempt": 3, "elapsed_ms": 202, "error_type": "TimeoutError", "kind": "timeout", "message": "no response within 0.2s"},
       "event": "attempt_failed",
       "node": "worker",
       "task_id": "prices",
-      "timestamp": "2026-12-14T08:49:33.702499Z"
+      "timestamp": "2026-12-17T15:14:00.146477Z"
     },
     ...,
     {
@@ -524,14 +542,29 @@ The file has one key per key of the graph state plus `schema_version`. This is t
       "event": "task_abandoned",
       "node": "scheduler",
       "task_id": "prices",
-      "timestamp": "2026-12-14T08:49:33.703513Z"
+      "timestamp": "2026-12-17T15:14:00.149443Z"
     },
     {
       "detail": {"abandoned": "prices", "depends_on": [], "origin": "prices", "reason": "attempt 3 failed (timeout, TimeoutError): no response within 0.2s", "replacement": "quotes", "repointed": ["compare"], "title": "Collect installer quotes"},
       "event": "task_reassigned",
       "node": "reassign",
       "task_id": "prices",
-      "timestamp": "2026-12-14T08:49:33.704404Z"
+      "timestamp": "2026-12-17T15:14:00.152729Z"
+    },
+    ...,
+    {
+      "detail": {"arguments": {"query": "BEG heat-pump subsidy cap 2026"}, "attempt": 1, "call": 1, "message": "'search' is not allowed for this task; allowed: calculator", "reason": "not_allowed", "tool": "search"},
+      "event": "tool_failed",
+      "node": "worker",
+      "task_id": "budget",
+      "timestamp": "2026-12-17T15:14:00.159418Z"
+    },
+    {
+      "detail": {"arguments": {"expression": "27500 * (100 - 50) / 100"}, "attempt": 1, "call": 2, "result": {"value": 13750.0}, "tool": "calculator"},
+      "event": "tool_called",
+      "node": "worker",
+      "task_id": "budget",
+      "timestamp": "2026-12-17T15:14:00.159710Z"
     },
     ...
   ],
@@ -549,7 +582,7 @@ above. What to know when reading it:
   while `task_status`, `results` and `verdicts` are alphabetical by task id.
 - `results` and `verdicts` hold the latest attempt per task. Earlier attempts are in `trace`
   (`attempt_failed`, `result_rejected` with the judge's reasons) and in `task_failures`.
-- `trace` has 46 events for the demo, in the order the state holds them. Events of workers that
+- `trace` has 52 events for the demo, in the order the state holds them. Events of workers that
   ran in the same step are grouped per worker, not sorted by timestamp.
 - `run_id` matches the run's log lines. It is set by `run_objective` (so by the `run` command) and
   `null` here because the demo invokes the graph directly.
