@@ -34,3 +34,23 @@ jobs:
         run: python -m mypy src
       - name: Tests
         run: python -m pytest
+
+  image:
+    name: Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: docker build -t agent-orchestrator .
+      - name: Run the demo without network
+        shell: bash
+        run: |
+          set -o pipefail
+          docker run --rm --network none agent-orchestrator | tee demo.txt
+          grep -q "outcome:  complete" demo.txt
+      - name: The run command refuses to start without a model
+        run: |
+          status=0
+          docker run --rm agent-orchestrator python -m orchestrator run "x" || status=$?
+          test "$status" -eq 2

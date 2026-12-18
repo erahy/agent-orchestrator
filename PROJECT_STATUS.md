@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-18 (session 13)
+Last updated: 2026-12-18 (session 14)
 
 ## Objective
 
@@ -94,14 +94,15 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server) |
-| 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, CI on GitHub Actions; no Docker) |
+| 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, CI on GitHub Actions, Docker image for the demo and `run`; no release) |
 | – | Worker tools | Done for offline tools (ADR 0010: registry, planner check, bounded tool loop, calculator; shown in the failure demo); no tool with side effects |
 | – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP and a scripted localhost server, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
 
 Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Parallel workers and
 structured state, Week 3's items, were done in Week 1; workers can now call tools. Still missing for the
-Definition of done: a verified live provider run and Docker.
+Definition of done: a verified live provider run and the v1.0 release. The Docker image was added on
+2026-12-18.
 
 Earlier: Week 2 (Core functionality, Dec 10–16). Ahead of plan: judge, retries
 and the synthesizer were scheduled for Weeks 2–4. Still missing for the Definition of done: a verified live provider run, worker tools, Docker.
@@ -183,10 +184,13 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   trace file) plus 2 new tests (plan names only registered tools; budget's tool events in detail).
   README demo output and run-trace excerpt replaced with a real run.
 
+- 2026-12-18 (session 14): `Dockerfile` (Python 3.12 slim, user id 10001, package only, demo as the
+  default command) and an allow-list `.dockerignore`; CI job `Docker image` builds it, runs the demo
+  without network and checks `outcome:  complete`, and checks that `run` exits 2 without a model.
+
 ## Remaining tasks
 
 - A live run against Ollama (or any OpenAI-compatible server) once one is available here.
-- Docker packaging (Dockerfile for `run` and the demo).
 - More tools (side-effect tools need an idempotency rule first), more end-to-end tests.
 
 ## Known bugs and limitations
@@ -222,6 +226,8 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   not checked against the registry; a worker only offers tools that are registered. The judge sees
   the final output, not the tool transcript. Tool results go into the trace verbatim (cut at 500
   characters). The `WorkerTurn` format has never met a real model.
+- The image installs the dependency ranges of `pyproject.toml`, not a lock file, so two builds can
+  differ. On Linux a mounted trace folder must be writable for user id 10001.
 - `task_script_key` relies on the first line of worker and judge prompts (`Task id: <id>`).
 - The OpenAI-compatible provider has never been run against a live server (no Ollama or API key
   on this PC). Whether Ollama accepts `response_format: json_schema` is unverified; fall back with
@@ -237,6 +243,12 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-18 (session 14): `pytest` 421 passed, `ruff check`, `ruff format --check`, `mypy src` (32
+source files) clean; no Python code changed. Image built locally (284 MB): the demo prints the same
+output as on the host with `--network none`; `run` without a model exits 2; `run` against the
+scripted test server on the host (`host.docker.internal`) ends `complete` and writes its trace to a
+mounted folder. No live model run.
 
 2026-12-18 (session 13): the demo-tools change (written in the 2026-12-17 evening session, which
 ended before committing; reviewed, re-checked and committed on 2026-12-18) with two README fixes (a
@@ -325,20 +337,16 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 ## Recommended next tasks
 
-1. Dockerfile for the `run` and demo commands, built and smoke-tested locally (Docker Desktop runs
-   on this PC when the user has it open) and in CI.
+1. A second offline tool, so a worker has to choose between two tools.
 2. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-3. A second offline tool, so a worker has to choose between two tools (for example a read-only
-   lookup over data passed in the task).
+3. Planner call timeout (`ORCH_PLANNER_TIMEOUT_SECONDS`), the only model call without one.
 
 ## Exact next step
 
-Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install .` from the repo, no dev
-dependencies, default command `python -m orchestrator.demo`) and a `.dockerignore` (`.venv`,
-caches, `run.json`). Add a CI job that builds the image and runs the demo in it, failing if the
-exit code is not 0 or the output lacks `outcome:  complete`; document `docker build` /
-`docker run` for the demo and for `run` (with `ORCH_MODEL_BASE_URL` pointing at the host's
-Ollama) in the README. Build and run it locally when Docker Desktop is up (never restart Docker or
-touch other container stacks on this PC), and let the CI job verify it on every push. CI runs on Ubuntu only; Windows is the development machine,
-where every session runs the suite.
+Give the planner node and the `reassign` node a timeout of their own
+(`ORCH_PLANNER_TIMEOUT_SECONDS`, `asyncio.timeout` as in the worker and judge): a planner timeout is
+recorded as a `PlannerFailure` and counts as one of `ORCH_PLANNER_MAX_ATTEMPTS`; a timed-out
+reassignment is recorded as `reassignment_failed`. Cover both with `Delayed` scripted replies. It
+closes the one place where a slow model can hold a run with no bound of the orchestrator's own, and
+matters most for the first run on a local CPU model.

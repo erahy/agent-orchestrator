@@ -142,6 +142,31 @@ On macOS/Linux use `.venv/bin/python` instead of `.venv\Scripts\python`.
 .venv\Scripts\python -m mypy src        # strict type check
 ```
 
+## Docker
+
+```powershell
+docker build -t agent-orchestrator .
+docker run --rm agent-orchestrator      # the failure demo: scripted models, no network needed
+```
+
+The image holds the installed package on `python:3.12-slim` without the development dependencies and
+runs as a non-root user. CI builds it on every push and runs the demo in it with no network.
+
+`run` takes its settings as environment variables. From inside a container, a model server on the
+host is at `host.docker.internal`, not `localhost`:
+
+```powershell
+docker run --rm `
+    -e ORCH_MODEL_PROVIDER=openai_compatible -e ORCH_MODEL_NAME=llama3.1:8b `
+    -e ORCH_MODEL_BASE_URL=http://host.docker.internal:11434/v1 `
+    -v "${PWD}/runs:/home/app/runs" `
+    agent-orchestrator python -m orchestrator run "Compare three vector databases" --trace-out runs/run.json
+```
+
+With Docker Engine on Linux, add `--add-host host.docker.internal:host-gateway`, make the model
+server listen on an address the container can reach, and make `runs` writable for user id 10001. This
+was checked on Docker Desktop with the scripted test server on the host, not with a real model.
+
 ## Running a plan
 
 All four models below are `ScriptedModel`s (deterministic replay, not an LLM). Worker and judge
@@ -598,6 +623,7 @@ above. What to know when reading it:
 ## Layout
 
 ```
+Dockerfile                  image for the demo and the run command
 src/orchestrator/
   config.py                 settings (ORCH_*)
   schema.py                 domain models
