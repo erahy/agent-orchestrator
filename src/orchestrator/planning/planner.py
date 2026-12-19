@@ -2,7 +2,8 @@
 
 A response is accepted only if it validates against the Plan schema and its dependency graph
 passes :func:`validate_plan`. Every rejected attempt is recorded as a :class:`PlannerFailure`
-and the model is re-asked with the rejection reasons, up to ``max_attempts`` calls in total.
+and the model is re-asked with the rejection reasons, up to ``max_attempts`` calls in total. Each
+call has ``timeout_seconds``; one that runs longer is cancelled and counts as a failed attempt.
 If no attempt succeeds, the update carries ``plan=None`` and the full failure history; the
 planner never raises for bad model output or provider errors.
 
@@ -10,6 +11,7 @@ With a :class:`~orchestrator.tools.ToolRegistry`, the prompt lists the registere
 that names any other tool is rejected (``unknown_tool``) and re-asked (ADR 0010).
 """
 
+import asyncio
 import logging
 from typing import TypedDict
 
@@ -90,10 +92,13 @@ async def plan_objective(
     *,
     model: StructuredModel,
     max_attempts: int,
+    timeout_seconds: float,
     tools: ToolRegistry | None = None,
 ) -> PlannerUpdate:
     if max_attempts < 1:
         raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
+    if timeout_seconds <= 0:
+        raise ValueError(f"timeout_seconds must be positive, got {timeout_seconds}")
 
     messages = [
         Message(role=Role.SYSTEM, content=PLANNER_SYSTEM_PROMPT),
@@ -110,8 +115,19 @@ async def plan_objective(
 
     for attempt in range(1, max_attempts + 1):
         rejected_output: str | None = None
+        deadline = asyncio.timeout(timeout_seconds)
         try:
-            plan = await model.generate(messages, Plan)
+            async with deadline:
+                plan = await model.generate(messages, Plan)
+        except TimeoutError as error:
+            # A TimeoutError raised by the provider itself is an exception, not our deadline.
+            expired = deadline.expired()
+            failure = PlannerFailure(
+                attempt=attempt,
+                kind=PlannerFailureKind.TIMEOUT if expired else PlannerFailureKind.EXCEPTION,
+                error_type=type(error).__name__,
+                message=f"no plan within {timeout_seconds:g}s" if expired else str(error),
+            )
         except InvalidModelOutputError as error:
             failure = PlannerFailure(
                 attempt=attempt,
@@ -194,12 +210,20 @@ class PlannerNode:
     """LangGraph node wrapping :func:`plan_objective` with an injected model."""
 
     def __init__(
-        self, model: StructuredModel, *, max_attempts: int, tools: ToolRegistry | None = None
+        self,
+        model: StructuredModel,
+        *,
+        max_attempts: int,
+        timeout_seconds: float,
+        tools: ToolRegistry | None = None,
     ) -> None:
         if max_attempts < 1:
             raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
+        if timeout_seconds <= 0:
+            raise ValueError(f"timeout_seconds must be positive, got {timeout_seconds}")
         self.model = model
         self.max_attempts = max_attempts
+        self.timeout_seconds = timeout_seconds
         self.tools = tools
 
     async def __call__(self, state: OrchestratorState) -> PlannerUpdate:
@@ -208,6 +232,7 @@ class PlannerNode:
                 state["objective"],
                 model=self.model,
                 max_attempts=self.max_attempts,
+                timeout_seconds=self.timeout_seconds,
                 tools=self.tools,
             )
 

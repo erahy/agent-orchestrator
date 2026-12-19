@@ -448,7 +448,9 @@ def provider_settings() -> OrchestratorSettings:
 def test_planner_node_uses_the_provider_and_reasks_after_invalid_output() -> None:
     endpoint = Recorder(reply("Sure! Here is a plan: ..."), reply(json.dumps(PLAN)))
     model = build_model(provider_settings(), transport=httpx.MockTransport(endpoint))
-    update = asyncio.run(plan_objective(PLAN["objective"], model=model, max_attempts=2))
+    update = asyncio.run(
+        plan_objective(PLAN["objective"], model=model, max_attempts=2, timeout_seconds=5)
+    )
     assert update["plan"] is not None
     assert [task.id for task in update["plan"].tasks] == ["facts", "risks", "brief"]
     assert [failure.error_type for failure in update["planner_failures"]] == [

@@ -80,7 +80,7 @@ def test_model_has_one_field_per_state_key_plus_the_version() -> None:
 def test_build_copies_every_state_key(demo_state: OrchestratorState) -> None:
     run_trace = build_run_trace(demo_state)
 
-    assert run_trace.schema_version == SCHEMA_VERSION == 2
+    assert run_trace.schema_version == SCHEMA_VERSION == 3
     assert run_trace.run_id is None, "the demo invokes the graph directly, without a run id"
     assert run_trace.objective == demo_state["objective"]
     assert run_trace.plan == demo_state["plan"]
@@ -133,7 +133,7 @@ def test_round_trip_of_a_state_with_only_an_objective(tmp_path: Path) -> None:
     path = tmp_path / "run.json"
 
     assert written(state, path) == {
-        "schema_version": 2,
+        "schema_version": 3,
         "run_id": None,
         "objective": "Nothing ran",
         "plan": None,
@@ -262,7 +262,7 @@ def test_write_creates_parent_directories_and_overwrites(tmp_path: Path) -> None
     assert load_run_trace(path).objective == "Second"
 
 
-@pytest.mark.parametrize("version", [0, 1, 3, 99, "2", 2.0, True, None])
+@pytest.mark.parametrize("version", [0, 1, 2, 99, "3", 3.0, True, None])
 def test_other_schema_versions_are_refused(
     demo_state: OrchestratorState, tmp_path: Path, version: object
 ) -> None:
@@ -277,7 +277,7 @@ def test_other_schema_versions_are_refused(
     assert raised.value.found == version
     assert type(raised.value.found) is type(version)
     assert str(raised.value) == (
-        f"run.json: unsupported run trace schema_version {version!r} (this version reads 2)"
+        f"run.json: unsupported run trace schema_version {version!r} (this version reads 3)"
     )
     assert isinstance(raised.value, RunTraceError)
 
@@ -294,7 +294,7 @@ def test_missing_schema_version_is_refused(demo_state: OrchestratorState, tmp_pa
 
 def test_version_is_checked_before_the_rest_of_the_document(tmp_path: Path) -> None:
     path = tmp_path / "run.json"
-    path.write_text('{"schema_version": 3, "layout": "something newer"}', encoding="utf-8")
+    path.write_text('{"schema_version": 4, "layout": "something newer"}', encoding="utf-8")
 
     with pytest.raises(UnsupportedRunTraceVersionError):
         load_run_trace(path)
@@ -305,7 +305,7 @@ def test_version_is_checked_before_the_rest_of_the_document(tmp_path: Path) -> N
     [
         (b"", "not UTF-8 JSON"),
         (b"{not json", "not UTF-8 JSON"),
-        (b'{"schema_version": 2, "objective": "cut off', "not UTF-8 JSON"),
+        (b'{"schema_version": 3, "objective": "cut off', "not UTF-8 JSON"),
         (b"\xff\xfe\x00{", "not UTF-8 JSON"),
         (b"[]", "expected a JSON object, got list"),
         (b'"run"', "expected a JSON object, got str"),

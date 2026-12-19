@@ -7,7 +7,7 @@ import pytest
 from orchestrator.config import OrchestratorSettings
 from orchestrator.graph import build_graph, run_config
 from orchestrator.planning.planner import PlannerNode, plan_objective
-from orchestrator.providers import Role, ScriptedModel, ScriptedResponse
+from orchestrator.providers import Delayed, Role, ScriptedModel, ScriptedResponse
 from orchestrator.schema import PlannerFailureKind, TaskStatus, TraceEvent
 from orchestrator.workers import task_script_key
 from tests.factories import AcceptingJudge, ListingSynthesizer
@@ -161,6 +161,33 @@ def test_provider_exception_is_recorded_not_raised(settings: OrchestratorSetting
     assert model.calls[1].messages == model.calls[0].messages
 
 
+def test_a_slow_plan_is_cancelled_and_the_next_attempt_can_succeed() -> None:
+    settings = OrchestratorSettings(_env_file=None, planner_timeout_seconds=0.5)
+    final, model = run([Delayed(30, VALID_PLAN), VALID_PLAN], settings)
+
+    assert final["plan"] is not None
+    [failure] = final["planner_failures"]
+    assert failure.kind is PlannerFailureKind.TIMEOUT
+    assert failure.error_type == "TimeoutError"
+    assert failure.message == "no plan within 0.5s"
+    assert model.calls[1].messages == model.calls[0].messages, "there is no reply to correct"
+    assert planner_events(final["trace"]) == ["planning_started", "plan_rejected", "plan_accepted"]
+
+
+def test_a_planner_that_is_always_too_slow_ends_the_run_as_failed() -> None:
+    settings = OrchestratorSettings(
+        _env_file=None, planner_timeout_seconds=0.05, planner_max_attempts=2
+    )
+    final, model = run([Delayed(30, VALID_PLAN)] * 2, settings)
+
+    assert final["plan"] is None
+    assert [f.kind for f in final["planner_failures"]] == [PlannerFailureKind.TIMEOUT] * 2
+    assert model.remaining == 0
+    report = final["final_report"]
+    assert report.outcome == "failed"
+    assert "no plan within 0.05s" in report.unresolved[0].detail
+
+
 def test_attempts_are_bounded_by_settings() -> None:
     settings = OrchestratorSettings(_env_file=None, planner_max_attempts=1)
     final, model = run(["{", VALID_PLAN], settings)
@@ -172,6 +199,22 @@ def test_attempts_are_bounded_by_settings() -> None:
 @pytest.mark.parametrize("attempts", [0, -1])
 def test_max_attempts_must_be_positive(attempts: int) -> None:
     with pytest.raises(ValueError, match="at least 1"):
-        PlannerNode(ScriptedModel([]), max_attempts=attempts)
+        PlannerNode(ScriptedModel([]), max_attempts=attempts, timeout_seconds=5)
     with pytest.raises(ValueError, match="at least 1"):
-        asyncio.run(plan_objective(OBJECTIVE, model=ScriptedModel([]), max_attempts=attempts))
+        asyncio.run(
+            plan_objective(
+                OBJECTIVE, model=ScriptedModel([]), max_attempts=attempts, timeout_seconds=5
+            )
+        )
+
+
+@pytest.mark.parametrize("timeout", [0, -1])
+def test_timeout_must_be_positive(timeout: float) -> None:
+    with pytest.raises(ValueError, match="must be positive"):
+        PlannerNode(ScriptedModel([]), max_attempts=1, timeout_seconds=timeout)
+    with pytest.raises(ValueError, match="must be positive"):
+        asyncio.run(
+            plan_objective(
+                OBJECTIVE, model=ScriptedModel([]), max_attempts=1, timeout_seconds=timeout
+            )
+        )

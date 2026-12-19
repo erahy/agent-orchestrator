@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-18 (session 14)
+Last updated: 2026-12-19 (session 15)
 
 ## Objective
 
@@ -34,9 +34,10 @@ src/orchestrator/
                    recursion_limit; run_objective() keeps the last state when the limit is hit
   planning/
     dependencies.py  validate_plan, topological layers, ready set, blocked-by-abandoned
-    planner.py       planner node: generate -> schema + dependency validation -> bounded re-ask
+    planner.py       planner node: generate (own deadline per call) -> schema + dependency validation
+                     -> bounded re-ask
     reassignment.py  reassign node: one replacement Task per abandoned task from the planner
-                     model (objective, plan, failure history), validated, inserted after the
+                     model (objective, plan, failure history; same deadline), validated, inserted after the
                      abandoned task, dependants re-pointed; per-lineage budget helpers
   workers/
     worker.py        worker node: one attempt of one task under asyncio.timeout; exceptions,
@@ -67,7 +68,7 @@ src/orchestrator/
                    list_models() as a one-request usability check
     factory.py     build_model(settings) for the openai_compatible provider
   tracing/
-    export.py      RunTrace (schema_version 2, mirrors OrchestratorState), build / dump / write /
+    export.py      RunTrace (schema_version 3, mirrors OrchestratorState), build / dump / write /
                    load_run_trace, typed errors for malformed files and unknown versions
     graph_doc.py   render_mermaid(graph); python -m orchestrator.tracing.graph_doc rewrites the
                    mermaid block in docs/graph.md
@@ -188,6 +189,12 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   default command) and an allow-list `.dockerignore`; CI job `Docker image` builds it, runs the demo
   without network and checks `outcome:  complete`, and checks that `run` exits 2 without a model.
 
+- 2026-12-19 (session 15): `ORCH_PLANNER_TIMEOUT_SECONDS` (default 60) bounds each planner call. A
+  late plan is a `PlannerFailure` of the new kind `timeout`, uses one planner attempt and is asked
+  again unchanged; a late replacement is `reassignment_failed` (`timeout: no replacement within Ns`).
+  A `TimeoutError` raised by the provider itself stays an `exception`. Run trace schema version 3
+  (new enum value). Every model call in the graph now has a deadline. 9 new test cases.
+
 ## Remaining tasks
 
 - A live run against Ollama (or any OpenAI-compatible server) once one is available here.
@@ -205,9 +212,8 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
 - `docs/graph.md` shows the `Send` fan-out as one dotted edge to a single `worker` node; a
   LangGraph upgrade that changes Mermaid output fails the sync test until the doc is regenerated.
 
-- An unusable replacement from the planner is not re-asked (recorded as `reassignment_failed`);
-  the `reassign` planner call has no timeout of its own. Each reassignment costs 2 extra graph
-  steps. ADRs 0002/0003 still describe abandonment as final (kept as historical records).
+- An unusable or late replacement from the planner is not re-asked (recorded as
+  `reassignment_failed`). Each reassignment costs 2 extra graph steps. ADRs 0002/0003 still describe abandonment as final (kept as historical records).
 - A failed review fails open (result kept, flagged `unreviewed`); the judge is not re-asked.
   Unreviewed results are not used by the synthesizer; they are listed as unresolved.
 - A failed synthesis is not re-asked; the report then has no summary (outcome `partial`).
@@ -232,9 +238,10 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
 - The OpenAI-compatible provider has never been run against a live server (no Ollama or API key
   on this PC). Whether Ollama accepts `response_format: json_schema` is unverified; fall back with
   `ORCH_MODEL_RESPONSE_FORMAT=json_object`.
-- The planner node has no timeout of its own: worst case is request timeout x (retries + 1) plus
-  backoff, times `ORCH_PLANNER_MAX_ATTEMPTS`. Default 30 s worker/judge timeouts are likely too
-  short for a local CPU model.
+- Planning can take `ORCH_PLANNER_TIMEOUT_SECONDS` x `ORCH_PLANNER_MAX_ATTEMPTS`. The default planner
+  timeout (60 s) equals the default HTTP request timeout, so a request that uses all of it leaves no
+  time for a transport retry. The defaults (30 s for workers and judge, 60 s for planner and
+  synthesizer) are likely too short for a local CPU model.
 - Reasoning-model `<think>` blocks before the JSON are not stripped (only code fences).
 - One httpx client per `generate` call; no connection reuse between calls.
 - Log lines get their context while they are formatted, so a `QueueHandler` in a host application
@@ -243,6 +250,11 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-19 (session 15): `pytest` 430 passed, `ruff check`, `ruff format --check`, `mypy src` (32
+source files) clean; `python -m orchestrator.demo` ends `complete`; graph doc up to date. The Docker
+image was not rebuilt locally (Docker Desktop was not running); CI builds it on push. No live model
+run.
 
 2026-12-18 (session 14): `pytest` 421 passed, `ruff check`, `ruff format --check`, `mypy src` (32
 source files) clean; no Python code changed. Image built locally (284 MB): the demo prints the same
@@ -337,16 +349,15 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 ## Recommended next tasks
 
-1. A second offline tool, so a worker has to choose between two tools.
-2. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
+1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-3. Planner call timeout (`ORCH_PLANNER_TIMEOUT_SECONDS`), the only model call without one.
+2. A second offline tool, so a worker has to choose between two tools.
+3. Keep the state when a run is interrupted (Ctrl+C loses it today).
 
 ## Exact next step
 
-Give the planner node and the `reassign` node a timeout of their own
-(`ORCH_PLANNER_TIMEOUT_SECONDS`, `asyncio.timeout` as in the worker and judge): a planner timeout is
-recorded as a `PlannerFailure` and counts as one of `ORCH_PLANNER_MAX_ATTEMPTS`; a timed-out
-reassignment is recorded as `reassignment_failed`. Cover both with `Delayed` scripted replies. It
-closes the one place where a slow model can hold a run with no bound of the orchestrator's own, and
-matters most for the first run on a local CPU model.
+Add a second offline, side-effect-free tool to `orchestrator/tools/` and to `default_tools()`: a
+`date_calculator` (days between two ISO dates, a date plus N days) with a pydantic input model, typed
+`ToolError`s for impossible dates and bounded offsets, following `calculator.py`. Test a worker that
+is offered both tools and calls each once, and a task that lists only one of them and is refused the
+other. Keep the failure demo unchanged.

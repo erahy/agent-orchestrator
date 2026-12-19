@@ -11,10 +11,12 @@ not depend on an abandoned task, and the plan with the replacement inserted pass
 :func:`find_plan_issues` (no unknown dependency, no cycle). The replacement goes into the plan
 right after the abandoned task, tasks that depended on the abandoned task are re-pointed to it,
 and the abandoned task stays in the plan with status ``abandoned``. An unusable reply is not
-re-asked: it is a failed reassignment and the run continues as if reassignment were off. The
-node never raises for model errors. See docs/adr/0006-planner-reassignment.md.
+re-asked: it is a failed reassignment and the run continues as if reassignment were off. So is a
+call that outlives its deadline. The node never raises for model errors. See
+docs/adr/0006-planner-reassignment.md.
 """
 
+import asyncio
 import json
 import logging
 from collections.abc import Mapping, Sequence
@@ -195,8 +197,13 @@ def replace_task(
     return Plan(objective=plan.objective, tasks=tuple(tasks)), []
 
 
-async def reassign_abandoned(state: OrchestratorState, *, model: StructuredModel) -> ReassignUpdate:
-    """Ask the planner for one replacement per task awaiting reassignment, in plan order."""
+async def reassign_abandoned(
+    state: OrchestratorState, *, model: StructuredModel, timeout_seconds: float
+) -> ReassignUpdate:
+    """Ask the planner for one replacement per task awaiting reassignment, in plan order.
+
+    ``timeout_seconds`` bounds each call, not the whole pass.
+    """
     plan = state.get("plan")
     if plan is None:
         return ReassignUpdate(plan=None, task_status={}, reassignments=[], trace=[])
@@ -212,7 +219,9 @@ async def reassign_abandoned(state: OrchestratorState, *, model: StructuredModel
         reason = abandon_reason(state, task_id)
         messages = reassignment_messages(plan, statuses, task, failure_history(state, task_id))
         with log_context(task_id=task_id):
-            outcome = await _ask_for_replacement(model, messages, plan, statuses, task_id)
+            outcome = await _ask_for_replacement(
+                model, messages, plan, statuses, task_id, timeout_seconds
+            )
         if isinstance(outcome, str):
             record = Reassignment(
                 abandoned_id=task_id, origin_id=origin, reason=reason, failure=outcome
@@ -274,12 +283,17 @@ def failed_event(node: str, record: Reassignment) -> TraceEvent:
 class ReassignNode:
     """LangGraph node wrapping :func:`reassign_abandoned` with the planner's model."""
 
-    def __init__(self, model: StructuredModel) -> None:
+    def __init__(self, model: StructuredModel, *, timeout_seconds: float) -> None:
+        if timeout_seconds <= 0:
+            raise ValueError(f"timeout_seconds must be positive, got {timeout_seconds}")
         self.model = model
+        self.timeout_seconds = timeout_seconds
 
     async def __call__(self, state: OrchestratorState) -> ReassignUpdate:
         with log_context(node=NODE_NAME):
-            return await reassign_abandoned(state, model=self.model)
+            return await reassign_abandoned(
+                state, model=self.model, timeout_seconds=self.timeout_seconds
+            )
 
 
 async def _ask_for_replacement(
@@ -288,10 +302,17 @@ async def _ask_for_replacement(
     plan: Plan,
     statuses: Mapping[str, TaskStatus],
     abandoned_id: str,
+    timeout_seconds: float,
 ) -> tuple[Plan, Task] | str:
     """The new plan and the replacement, or why the model's reply cannot be used."""
+    deadline = asyncio.timeout(timeout_seconds)
     try:
-        replacement = await model.generate(messages, Task)
+        async with deadline:
+            replacement = await model.generate(messages, Task)
+    except TimeoutError as error:
+        if deadline.expired():
+            return f"timeout: no replacement within {timeout_seconds:g}s"
+        return f"exception: {type(error).__name__}: {error}"
     except (InvalidModelOutputError, ValidationError) as error:
         return f"invalid_output: {type(error).__name__}: {error}"
     except Exception as error:

@@ -89,7 +89,8 @@ which needs scripts and is built in code.
   available on the development machine, so prompt quality and each server's `response_format`
   support are unverified.
 - The planner has no deadline of its own; with this provider its worst case is bounded
-  by the request timeout times the attempts plus the backoff delays.
+  by the request timeout times the attempts plus the backoff delays. (Changed on 2026-12-19:
+  `ORCH_PLANNER_TIMEOUT_SECONDS` bounds each planner call.)
 - Default node timeouts (30 s for workers and the judge) may be short for a local model on CPU;
   the README example raises them.
 - Reasoning models that put text before the JSON (for example a `<think>` block) are not handled

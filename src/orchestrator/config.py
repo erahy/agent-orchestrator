@@ -55,6 +55,12 @@ class OrchestratorSettings(BaseSettings):
         le=3600,
         description="Wall-clock budget for the final synthesis call.",
     )
+    planner_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        le=3600,
+        description="Wall-clock budget for one planner call: one plan attempt or one replacement.",
+    )
     planner_max_attempts: int = Field(
         default=2,
         ge=1,

@@ -33,7 +33,7 @@ from orchestrator.schema import (
 )
 from orchestrator.state import OrchestratorState
 
-SCHEMA_VERSION: Final = 2
+SCHEMA_VERSION: Final = 3
 """Version of the ``run.json`` layout. Raise it whenever a field is added, removed or changes
 meaning; :func:`load_run_trace` refuses every other version."""
 
@@ -63,7 +63,7 @@ class RunTrace(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    schema_version: Literal[2] = SCHEMA_VERSION
+    schema_version: Literal[3] = SCHEMA_VERSION
     run_id: NonEmptyStr | None = None
     """Matches the ``run_id`` of the run's log lines; ``None`` for a graph invoked directly."""
     objective: NonEmptyStr

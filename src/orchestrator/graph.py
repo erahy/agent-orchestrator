@@ -82,7 +82,12 @@ def build_graph(
     builder = StateGraph(OrchestratorState)
     builder.add_node(
         PLANNER_NODE,
-        PlannerNode(planner_model, max_attempts=settings.planner_max_attempts, tools=tools),
+        PlannerNode(
+            planner_model,
+            max_attempts=settings.planner_max_attempts,
+            timeout_seconds=settings.planner_timeout_seconds,
+            tools=tools,
+        ),
     )
     builder.add_node(
         SCHEDULER_NODE,
@@ -91,7 +96,10 @@ def build_graph(
             max_reassignments=settings.max_reassignments,
         ),
     )
-    builder.add_node(REASSIGN_NODE, ReassignNode(planner_model))
+    builder.add_node(
+        REASSIGN_NODE,
+        ReassignNode(planner_model, timeout_seconds=settings.planner_timeout_seconds),
+    )
     builder.add_node(
         WORKER_NODE,
         WorkerNode(

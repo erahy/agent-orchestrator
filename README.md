@@ -36,7 +36,8 @@ run has been verified yet. Everything marked *planned* below is not implemented.
   [ADR 0005](docs/adr/0005-openai-compatible-provider.md)).
 - **Planner node** (`orchestrator.planning.planner`): asks the model for a `Plan`, validates
   the schema and the dependency graph, records each rejected attempt as a `PlannerFailure`,
-  and re-asks up to a configured limit. It never raises for bad output.
+  and re-asks up to a configured limit. A call that exceeds `ORCH_PLANNER_TIMEOUT_SECONDS` is
+  cancelled and counts as one of those attempts. It never raises for bad output.
 - **Workers** (`orchestrator.workers`): the scheduler node runs after the planner and after
   each judge pass. It marks every ready task `running` and the graph fans them out with
   `Send`, one worker per task. A worker gets only its task (including the tool names it may
@@ -75,7 +76,7 @@ run has been verified yet. Everything marked *planned* below is not implemented.
   rejections). A reply is used only if it is a valid `Task` with a new id, depends on no abandoned
   task and keeps the plan acyclic; it is inserted into the plan and the abandoned task's
   dependants are re-pointed to it, so they run on its result. The abandoned task stays in the
-  plan as `abandoned`. An unusable reply is not re-asked: it is recorded as
+  plan as `abandoned`. An unusable or late reply is not re-asked: it is recorded as
   `reassignment_failed` and the task and its dependants are reported as before; a spent budget
   is recorded the same way, so a replacement of a replacement cannot loop. See
   [ADR 0006](docs/adr/0006-planner-reassignment.md).
@@ -270,7 +271,8 @@ Example with Ollama (after `ollama pull llama3.1:8b`):
 ```powershell
 $env:ORCH_MODEL_PROVIDER = "openai_compatible"
 $env:ORCH_MODEL_NAME = "llama3.1:8b"
-$env:ORCH_WORKER_TIMEOUT_SECONDS = "120"   # local models are often slower than the 30s default
+$env:ORCH_PLANNER_TIMEOUT_SECONDS = "180"  # local models are often slower than the defaults
+$env:ORCH_WORKER_TIMEOUT_SECONDS = "120"
 $env:ORCH_JUDGE_TIMEOUT_SECONDS = "120"
 $env:ORCH_SYNTHESIZER_TIMEOUT_SECONDS = "180"
 .venv\Scripts\python -m orchestrator run "Compare three vector databases and recommend one" --trace-out runs\run.json
@@ -532,7 +534,7 @@ The file has one key per key of the graph state plus `schema_version`. This is t
   },
   "review_failures": [],
   "run_id": null,
-  "schema_version": 2,
+  "schema_version": 3,
   "task_failures": [
     {
       "attempt": 1,
@@ -617,7 +619,7 @@ above. What to know when reading it:
   name, settings or environment variables. Failure messages are the text of the exception that
   was caught, so with a real provider they can name the endpoint that failed.
 - `load_run_trace` raises `UnsupportedRunTraceVersionError` for any `schema_version` other than
-  2 and `MalformedRunTraceError` for a file that is not JSON or does not match the schema
+  3 and `MalformedRunTraceError` for a file that is not JSON or does not match the schema
   (unknown keys included); both derive from `RunTraceError`.
 
 ## Layout

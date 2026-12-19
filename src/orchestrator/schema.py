@@ -148,6 +148,8 @@ class TaskFailure(_Model):
 
 class PlannerFailureKind(StrEnum):
     EXCEPTION = "exception"
+    TIMEOUT = "timeout"
+    """The call outlived the planner's own deadline and was cancelled."""
     INVALID_OUTPUT = "invalid_output"
     """The model's response did not validate against the Plan schema."""
     INVALID_PLAN = "invalid_plan"

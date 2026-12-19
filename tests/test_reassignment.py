@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from orchestrator.config import OrchestratorSettings
 from orchestrator.graph import build_graph, run_config
 from orchestrator.planning import (
+    ReassignNode,
     abandon_reason,
     awaiting_reassignment,
     failure_history,
@@ -70,6 +71,7 @@ def run(
     settings = OrchestratorSettings(
         _env_file=None,
         worker_timeout_seconds=0.1,
+        planner_timeout_seconds=0.5,
         max_task_retries=0,
         max_reassignments=max_reassignments,
     )
@@ -221,6 +223,8 @@ def test_lineage_budget_bounds_a_chain_of_failing_replacements() -> None:
     [
         ({"id": "a2", "title": "x"}, "invalid_output: InvalidModelOutputError: "),
         (RuntimeError("planner down"), "exception: RuntimeError: planner down"),
+        (TimeoutError("socket timed out"), "exception: TimeoutError: socket timed out"),
+        (Delayed(30, task("a2")), "timeout: no replacement within 0.5s"),
         (task("b"), "invalid_replacement: task id 'b' is already used in the plan"),
         (task("a2", "a"), "invalid_replacement: depends on abandoned task 'a'"),
         (task("a2", "b"), "invalid_replacement: dependency cycle: "),
@@ -379,9 +383,16 @@ def test_failure_history_lists_failures_and_rejections_in_attempt_order() -> Non
 
 def test_reassign_node_without_a_plan_changes_nothing() -> None:
     update = asyncio.run(
-        reassign_abandoned(OrchestratorState(objective="x"), model=ScriptedModel([]))
+        reassign_abandoned(
+            OrchestratorState(objective="x"), model=ScriptedModel([]), timeout_seconds=5
+        )
     )
     assert update == {"plan": None, "task_status": {}, "reassignments": [], "trace": []}
+
+
+def test_reassign_node_timeout_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="must be positive"):
+        ReassignNode(ScriptedModel([]), timeout_seconds=0)
 
 
 def test_reassignment_record_needs_exactly_one_outcome() -> None:

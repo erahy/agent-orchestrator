@@ -257,7 +257,9 @@ def test_planner_lists_the_tools_and_rejects_unknown_ones() -> None:
         ],
     }
     model = ScriptedModel([plan_with, fixed])
-    update = asyncio.run(plan_objective("o", model=model, max_attempts=2, tools=default_tools()))
+    update = asyncio.run(
+        plan_objective("o", model=model, max_attempts=2, timeout_seconds=5, tools=default_tools())
+    )
 
     assert update["plan"] is not None
     assert update["plan"].tasks[0].required_tools == ("calculator",)
@@ -276,7 +278,7 @@ def test_planner_without_a_registry_accepts_any_tool_name() -> None:
         "tasks": [{"id": "a", "title": "A", "instructions": "Do a.", "required_tools": ["search"]}],
     }
     model = ScriptedModel([plan])
-    update = asyncio.run(plan_objective("o", model=model, max_attempts=1))
+    update = asyncio.run(plan_objective("o", model=model, max_attempts=1, timeout_seconds=5))
 
     assert update["plan"] is not None
     assert model.calls[0].messages[-1].content == "Objective:\no"

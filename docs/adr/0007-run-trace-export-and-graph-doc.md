@@ -51,7 +51,8 @@ hide the difference between "no such file" and "not a run trace".
 
 There is no migration code and no acceptance of older versions, because there are none yet. The
 version must be raised on any change to the layout, including an added optional field: models
-reject unknown fields, so an older reader could not load the newer file anyway.
+reject unknown fields, so an older reader could not load the newer file anyway. The same goes for a
+new enum value: version 3 (2026-12-19) added `timeout` to the planner failure kinds.
 
 The loader validates fields, it does not re-apply the state reducers' checks (for example that a
 result is filed under its own task id). The file is a record of a run, not an input to resume one.

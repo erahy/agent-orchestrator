@@ -115,3 +115,5 @@ included, was accepted.
 - Blocked tasks are still `pending` in `task_status`; a re-pointed dependant simply becomes ready
   once the replacement succeeds.
 - The planner call in `reassign` has no timeout of its own, like the initial planning call.
+  (Changed on 2026-12-19: both calls are bounded by `ORCH_PLANNER_TIMEOUT_SECONDS`, and a late
+  replacement is a failed reassignment.)

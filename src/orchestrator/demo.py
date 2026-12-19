@@ -198,6 +198,7 @@ def demo_settings(
         worker_timeout_seconds=worker_timeout_seconds,
         judge_timeout_seconds=1.0,
         synthesizer_timeout_seconds=1.0,
+        planner_timeout_seconds=1.0,
         planner_max_attempts=1,
         max_reassignments=1,
         model_provider="scripted",
