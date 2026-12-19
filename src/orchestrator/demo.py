@@ -2,7 +2,7 @@
 
 Every model here is a :class:`ScriptedModel` (deterministic replay, not an LLM) and nothing goes
 over the network. The graph gets the built-in tool registry
-(:func:`orchestrator.tools.default_tools`, only the offline calculator), so the planner may only
+(:func:`orchestrator.tools.default_tools`, offline tools only), so the planner may only
 name registered tools. The five-task plan is scripted so that, in one run:
 
 - ``sources`` raises an exception on attempt 1, succeeds on attempt 2 and is accepted;

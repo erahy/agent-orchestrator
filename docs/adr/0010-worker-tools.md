@@ -63,6 +63,18 @@ cannot exhaust memory or time. It has no side effects, so retrying an attempt ca
 action in the world. Tools with side effects (HTTP, files) need an idempotency rule first and are
 out of scope here.
 
+### 6. Second tool: dates, without a clock (added 2026-12-19)
+
+`date_calculator` takes `start` and either `end` (how many days between them) or any of `years`,
+`months`, `weeks`, `days` (the date that far away). Both questions share one flat schema, for the
+same reason as `WorkerTurn`. Years and months move first, then weeks and days; a day the target
+month does not have becomes that month's last day. Only `YYYY-MM-DD` is accepted: Pydantic would
+otherwise read a number as a timestamp.
+
+It does not offer today's date. A tool that read the clock could answer a retried attempt
+differently from the first one, and a trace could not be checked later. Working days are left out
+because they need a holiday calendar the tool does not have.
+
 ## Consequences
 
 - A worker attempt with tools costs more model calls; `ORCH_WORKER_TIMEOUT_SECONDS` must cover them.

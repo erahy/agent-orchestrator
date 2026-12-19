@@ -47,8 +47,10 @@ run has been verified yet. Everything marked *planned* below is not implemented.
   validation becomes a `TaskFailure` (kind, error type, message, attempt) and the task is
   marked `failed`, never crashing the run.
 - **Worker tools** (`orchestrator.tools`): a `Tool` base class (name, description, Pydantic input
-  model), a `ToolRegistry`, and `calculator`, an offline arithmetic tool that parses the
-  expression with `ast` and never calls `eval` (bounded exponents, integer size and length).
+  model), a `ToolRegistry`, and two offline tools: `calculator` parses an arithmetic expression
+  with `ast` and never calls `eval` (bounded exponents, integer size and length);
+  `date_calculator` counts the days between two ISO dates or moves a date by years, months, weeks
+  and days. It never reads the clock, so a task that depends on today's date must state it.
   With `build_graph(..., tools=default_tools())` (the `run` command does this), the planner sees
   the registered tools and a plan naming any other tool is rejected and re-asked; a worker whose
   task lists a registered tool runs a loop of turns: the model returns either a tool call or its
@@ -331,7 +333,7 @@ bad key) fails at once with `ProviderRequestError`. The API key is never logged.
 
 Runs a five-task plan (six tasks after the reassignment) with scripted models (no LLM, no
 network, no randomness; about two seconds including interpreter start-up) and the built-in tool
-registry (`default_tools()`, the calculator), and prints a timeline built from the run's trace,
+registry (`default_tools()`), and prints a timeline built from the run's trace,
 then the final report:
 
 - `sources` raises `ConnectionError` on attempt 1, succeeds on attempt 2 and is accepted;
@@ -644,6 +646,7 @@ src/orchestrator/
                             when the task lists a registered tool), failures as data
   tools/base.py             Tool, ToolRegistry, ToolError
   tools/calculator.py       calculator tool: ast-based arithmetic, no eval
+  tools/dates.py            date_calculator tool: days between dates, date plus an offset
   judge/judge.py            judge node: concurrent reviews, verdicts and review failures
   synthesis/synthesizer.py  synthesizer node: final report from accepted results + issues
   providers/base.py         StructuredModel protocol, Message, InvalidModelOutputError

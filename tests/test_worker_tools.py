@@ -265,10 +265,13 @@ def test_planner_lists_the_tools_and_rejects_unknown_ones() -> None:
     assert update["plan"].tasks[0].required_tools == ("calculator",)
     [failure] = update["planner_failures"]
     assert failure.kind is PlannerFailureKind.INVALID_PLAN
-    assert failure.details == ("task 'a' requires unknown tool 'search' (available: calculator)",)
+    assert failure.details == (
+        "task 'a' requires unknown tool 'search' (available: calculator, date_calculator)",
+    )
     first_request = model.calls[0].messages[-1].content
     assert "Tools workers can call" in first_request
     assert "- calculator: Evaluates one arithmetic expression" in first_request
+    assert "- date_calculator: Calendar arithmetic." in first_request
     assert "unknown tool 'search'" in model.calls[1].messages[-1].content
 
 
@@ -334,6 +337,43 @@ def test_graph_run_with_tools_end_to_end() -> None:
     assert "cost attempt 1 called calculator" in timeline
     assert 'arguments: {"expression": "1050 * 12"}' in timeline
     assert 'result: {"value": 12600}' in timeline
+
+
+def test_one_attempt_can_use_both_default_tools() -> None:
+    task = TASK.model_copy(update={"required_tools": ("date_calculator", "calculator")})
+    update, model = attempt(
+        call("date_calculator", start="2026-12-03", end="2027-01-14"),
+        call("calculator", expression="42 * 350"),
+        done(total=14700),
+        task=task,
+        tools=default_tools(),
+    )
+
+    calls = [event for event in update["trace"] if event.event == "tool_called"]
+    assert [(event.detail["tool"], event.detail["call"]) for event in calls] == [
+        ("date_calculator", 1),
+        ("calculator", 2),
+    ]
+    assert calls[0].detail["result"] == {
+        "days": 42,
+        "start_weekday": "Thursday",
+        "end_weekday": "Thursday",
+    }
+    prompt = model.calls[0].messages[-1].content
+    assert prompt.index("- date_calculator:") < prompt.index("- calculator:")
+    assert update["task_status"] == {"cost": TaskStatus.SUCCEEDED}
+
+
+def test_a_registered_tool_the_task_does_not_list_is_refused() -> None:
+    update, model = attempt(
+        call("date_calculator", start="2026-12-19", days=1), done(), tools=default_tools()
+    )
+
+    [refused] = [event for event in update["trace"] if event.event == "tool_failed"]
+    assert refused.detail["tool"] == "date_calculator"
+    assert refused.detail["reason"] == "not_allowed"
+    assert "date_calculator" not in model.calls[0].messages[-1].content
+    assert update["task_status"] == {"cost": TaskStatus.SUCCEEDED}
 
 
 def test_timeline_names_a_refused_tool_call() -> None:

@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-19 (session 15)
+Last updated: 2026-12-19 (session 16)
 
 ## Objective
 
@@ -58,6 +58,7 @@ src/orchestrator/
     base.py        Tool base class (name, description, pydantic input model), ToolRegistry,
                    ToolError / ToolArgumentsError
     calculator.py  calculator: ast-based arithmetic, never eval; bounded exponent, int size, length
+    dates.py       date_calculator: days between ISO dates, date plus an offset; never reads the clock
   providers/
     base.py        StructuredModel protocol (async), InvalidModelOutputError
     scripted.py    ScriptedModel: deterministic replay for tests and demo mode (not an LLM);
@@ -96,7 +97,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server) |
 | 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, CI on GitHub Actions, Docker image for the demo and `run`; no release) |
-| – | Worker tools | Done for offline tools (ADR 0010: registry, planner check, bounded tool loop, calculator; shown in the failure demo); no tool with side effects |
+| – | Worker tools | Done for offline tools (ADR 0010: registry, planner check, bounded tool loop, calculator, date calculator; the calculator is shown in the failure demo); no tool with side effects |
 | – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP and a scripted localhost server, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
 
@@ -195,6 +196,11 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   A `TimeoutError` raised by the provider itself stays an `exception`. Run trace schema version 3
   (new enum value). Every model call in the graph now has a deadline. 9 new test cases.
 
+- 2026-12-19 (session 16): second offline tool, `date_calculator`, in `default_tools()` (so `run` offers
+  it and the planner may name it). Strict `YYYY-MM-DD` input, month ends clamped, results outside the
+  years 1-9999 refused. A worker uses both tools in one attempt, and is refused the one its task does
+  not list. 34 new test cases; ADR 0010, section 6. The failure demo is unchanged.
+
 ## Remaining tasks
 
 - A live run against Ollama (or any OpenAI-compatible server) once one is available here.
@@ -250,6 +256,10 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-19 (session 16): `pytest` 464 passed, `ruff check`, `ruff format --check`, `mypy src` (33
+source files) clean; `python -m orchestrator.demo` ends `complete`. Docker image not rebuilt locally
+(Docker Desktop not running); CI builds it on push. No live model run.
 
 2026-12-19 (session 15): `pytest` 430 passed, `ruff check`, `ruff format --check`, `mypy src` (32
 source files) clean; `python -m orchestrator.demo` ends `complete`; graph doc up to date. The Docker
@@ -351,13 +361,15 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-2. A second offline tool, so a worker has to choose between two tools.
-3. Keep the state when a run is interrupted (Ctrl+C loses it today).
+2. Keep the state when a run is interrupted (Ctrl+C loses it today).
+3. Say in the run trace that the step limit stopped a run (today it is only a missing final report).
 
 ## Exact next step
 
-Add a second offline, side-effect-free tool to `orchestrator/tools/` and to `default_tools()`: a
-`date_calculator` (days between two ISO dates, a date plus N days) with a pydantic input model, typed
-`ToolError`s for impossible dates and bounded offsets, following `calculator.py`. Test a worker that
-is offered both tools and calls each once, and a task that lists only one of them and is refused the
-other. Keep the failure demo unchanged.
+Make `run` survive Ctrl+C: `run_objective` already keeps the last state when the step limit ends a
+run; do the same when the run is cancelled, so `--trace-out` is written and the timeline so far is
+printed before exiting with code 130. Record why the run stopped (`step_limit`, `interrupted`) in the
+trace, which means a new trace `schema_version`. Test it in-process with
+`signal.raise_signal(SIGINT)` from a scripted model, which works on Windows and Linux (browser-agent's
+interrupt test does this). browser-agent's `RunTraceRecorder.abandon` is the pattern: write
+synchronously, never hide the original exception.

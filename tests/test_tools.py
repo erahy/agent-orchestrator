@@ -153,8 +153,8 @@ def test_registry_refuses_duplicate_names() -> None:
         ToolRegistry([Calculator(), Calculator()])
 
 
-def test_default_tools_are_the_calculator_only() -> None:
-    assert default_tools().names == ("calculator",)
+def test_default_tools_are_the_two_offline_ones() -> None:
+    assert default_tools().names == ("calculator", "date_calculator")
 
 
 def test_float_results_stay_finite() -> None:
