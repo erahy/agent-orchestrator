@@ -285,6 +285,21 @@ cannot be reached or refuses the key. Then it runs the graph and prints the time
 report in the format shown under [Failure demo](#failure-demo). `--trace-out` also writes the
 [run trace](#run-trace); `--verbose` logs each decision to stderr while the run is in progress.
 
+Without `--verbose`, a run started in a terminal shows one line on stderr per completed graph step, so
+you can see which tasks are being worked on:
+
+```text
+planning
+step 1: planner: 3 task(s) planned
+step 2: scheduler: started facts, risks
+step 3: worker: finished facts, risks
+step 4: judge: 2 of 3 task(s) accepted so far
+step 5: scheduler: started brief
+```
+
+The numbers count towards `ORCH_MAX_GRAPH_STEPS`; a step that had nothing to do has no line. Nothing
+of this is written when stderr is redirected or with `--log-format json`.
+
 With `--log-format json` everything the run writes to stderr is one JSON object per line. Without
 `--verbose` that is problems only, for example a retry inside one of several parallel workers
 (recorded against the scripted test server, not a model):

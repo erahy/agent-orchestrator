@@ -185,10 +185,13 @@ async def run_objective(
         if on_step is not None:
             on_step(state)
         try:
+            # LangGraph streams the input back before the first step; that is not a step.
+            echoed = False
             async for values in graph.astream(state, config=config, stream_mode="values"):
                 state = cast(OrchestratorState, values)
-                if on_step is not None:
+                if on_step is not None and echoed:
                     on_step(state)
+                echoed = True
         except GraphRecursionError:
             return GraphRun(state, stopped=StopReason.STEP_LIMIT)
     return GraphRun(state)

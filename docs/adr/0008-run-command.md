@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-15
-- Amended: 2026-12-20 (section 6: Ctrl+C)
+- Amended: 2026-12-20 (section 6: Ctrl+C; section 7: progress)
 
 ## Context
 
@@ -72,11 +72,25 @@ Considered and rejected: following per-node updates so that a worker that finish
 interrupted step is kept. It would mean applying the state reducers outside LangGraph, and the saved
 state would be one that no completed step of the graph ever had.
 
+### 7. One progress line per step, on a terminal only (2026-12-20)
+
+A local model can take minutes per step, and a silent command looks stuck. `run` prints one line per
+completed step, built from the trace events that step added, through the same `on_step` callback as
+section 6. The scheduler's line names the tasks it started, which is what the run is busy with until the
+next line.
+
+It goes to stderr, because stdout holds the result, and only when stderr is a terminal: in a pipe or a
+CI log, stderr keeps its meaning of problems only. `--verbose` and `--log-format json` turn it off, since
+both already report more. Failure reasons are left to the timeline.
+
+LangGraph streams the input back before the first step. `run_objective` no longer passes that on as a
+step, so the line numbers match `ORCH_MAX_GRAPH_STEPS`.
+
 ## Consequences
 
 - The command has been run over a real local HTTP connection, but against a scripted server, not a
   language model.
-- Nothing is printed while a run is in progress unless `--verbose` is given. Verbose output is plain
-  log lines; structured logs are a separate step.
+- Progress is per step, not per task: while parallel workers run, nothing says which of them are done.
+  With stderr redirected, nothing is printed during a run unless `--verbose` is given.
 - After Ctrl+C the results of the step in progress are lost, including those of parallel workers that
   had already finished. Only SIGINT is handled; SIGTERM (`docker stop`) still loses the state.

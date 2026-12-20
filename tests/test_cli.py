@@ -55,6 +55,21 @@ def run(*argv: str, handler: Handler | AsyncHandler | None = None) -> tuple[int,
     return code, out.getvalue(), err.getvalue()
 
 
+class Terminal(io.StringIO):
+    """Test double: a stream that says it is a terminal."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def run_on_terminal(*argv: str, handler: Handler | AsyncHandler | None = None) -> tuple[int, str]:
+    """Exit code and stderr of a run whose stderr is a terminal."""
+    err = Terminal()
+    transport = httpx.MockTransport(handler or FakeServer())
+    code = main(["run", *argv], out=io.StringIO(), err=err, transport=transport)
+    return code, err.getvalue()
+
+
 def schema_of(request: httpx.Request) -> str | None:
     """The requested schema's name; ``None`` for the ``/models`` check."""
     if request.method == "GET":
@@ -133,6 +148,45 @@ def test_step_limit_keeps_the_work_done_so_far(
     assert trace.stopped is StopReason.STEP_LIMIT
     assert set(trace.results) == {"facts", "risks"}
     assert trace.task_status["brief"] is TaskStatus.PENDING
+
+
+@pytest.mark.usefixtures("configured")
+def test_a_terminal_shows_one_line_per_step() -> None:
+    code, err = run_on_terminal("Write a short brief")
+
+    assert code == EXIT_COMPLETE
+    assert err.splitlines() == [
+        "planning",
+        "step 1: planner: 3 task(s) planned",
+        "step 2: scheduler: started facts, risks",
+        "step 3: worker: finished facts, risks",
+        "step 4: judge: 2 of 3 task(s) accepted so far",
+        "step 5: scheduler: started brief",
+        "step 6: worker: finished brief",
+        "step 7: judge: 3 of 3 task(s) accepted so far",
+        "step 8: scheduler: nothing left to run",
+        "step 9: synthesizer: final report built, outcome complete",
+    ]
+
+
+@pytest.mark.usefixtures("configured")
+def test_progress_stops_at_the_step_limit_it_is_counted_against(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ORCH_MAX_GRAPH_STEPS", "4")
+    _, err = run_on_terminal("Write a short brief")
+    *_, last_step, error = err.splitlines()
+    assert last_step.startswith("step 4: ")
+    assert "stopped after 4 graph steps" in error
+
+
+@pytest.mark.usefixtures("configured")
+@pytest.mark.parametrize("option", [["--verbose"], ["--log-format", "json"]])
+def test_no_progress_lines_among_log_lines(option: list[str]) -> None:
+    code, err = run_on_terminal("Write a short brief", *option)
+    assert code == EXIT_COMPLETE
+    assert "planning\n" not in err
+    assert "step 1" not in err
 
 
 def interrupt_at(schema: str | None, *, text: bytes = b"") -> AsyncHandler:

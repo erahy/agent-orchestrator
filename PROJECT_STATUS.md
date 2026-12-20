@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-20 (session 17)
+Last updated: 2026-12-20 (session 18)
 
 ## Objective
 
@@ -206,6 +206,10 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   cancellation through; `GraphRun.finished` became `GraphRun.stopped` (`step_limit` / `interrupted` /
   `None`), which the run trace records (schema version 4). 9 new test cases, with a real SIGINT raised
   in each kind of model call; ADR 0008, section 6.
+- 2026-12-20 (session 18): progress lines in `run` (`render_step` in `timeline.py`): one per completed graph
+  step on stderr, only when it is a terminal and without `--verbose` or `--log-format json`.
+  `run_objective(on_step=...)` no longer reports LangGraph's echo of the input as a step. `demo_graph()`
+  split out of `run_demo`. 6 new test cases; ADR 0008, section 7.
 
 ## Remaining tasks
 
@@ -235,7 +239,8 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
 - Each dependency layer and each retry round costs three graph steps (scheduler, worker, judge),
   plus planner and synthesizer once, so `ORCH_MAX_GRAPH_STEPS=50` allows ~15 rounds; hitting it
   ends the run without synthesis (`run_objective` keeps the state, plain `graph.ainvoke` raises).
-- The `run` command shows no progress without `--verbose`. After Ctrl+C the results of the step in
+- Progress lines in `run` are per graph step, so nothing says which of several parallel workers are done;
+  with stderr redirected only `--verbose` shows progress. After Ctrl+C the results of the step in
   progress are lost, including those of parallel workers that had finished; SIGTERM is not handled.
 - Tools run only when the graph is built with a registry (`run` and the demo pass the
   calculator). ADR 0010 still says the demo runs without a registry (kept as a historical
@@ -262,6 +267,10 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-20 (session 18): `pytest` 479 passed, `ruff check`, `ruff format --check`, `mypy src` (33
+source files) clean. Docker image not rebuilt locally (Docker Desktop not running); CI builds it on
+push. No live model run.
 
 2026-12-20 (session 17): `pytest` 473 passed, `ruff check`, `ruff format --check`, `mypy src` (33
 source files) clean; `python -m orchestrator.demo --trace-out` ends `complete`. Docker image not
@@ -371,12 +380,12 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-2. Progress output for `run` without `--verbose`, so that a long run does not look stuck.
-3. Strip a leading `<think>` block from replies before parsing the JSON (reasoning models).
+2. Strip a leading `<think>` block from replies before parsing the JSON (reasoning models).
 
 ## Exact next step
 
-Show progress in `run`: when stderr is a terminal, print one line per completed graph step (for
-example `step 4: judge, 2 of 3 tasks accepted`), using the `on_step` callback `run_objective` now has.
-Nothing when stderr is redirected, with `--verbose` or with `--log-format json`. Keep the wording in
-`timeline.py`, test it on a list of states and once through `main` with a stream whose `isatty` is true.
+Strip one leading `<think>...</think>` block from a reply before its JSON is parsed, in
+`providers/openai_compatible.py` next to the code-fence handling, because local reasoning models often
+send one. Only at the start of the reply, and only when it is closed; an unclosed block stays an invalid
+output, which is retried. Cover: block then JSON, block then fenced JSON, unclosed block, and `<think>`
+inside a JSON string (must be untouched).

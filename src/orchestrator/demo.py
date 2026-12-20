@@ -34,7 +34,7 @@ from typing import Final, cast
 from pydantic import JsonValue
 
 from orchestrator.config import OrchestratorSettings
-from orchestrator.graph import build_graph, run_config
+from orchestrator.graph import OrchestratorGraph, build_graph, run_config
 from orchestrator.providers import Delayed, ScriptedModel, ScriptedResponse
 from orchestrator.state import OrchestratorState
 from orchestrator.timeline import render_timeline
@@ -205,10 +205,9 @@ def demo_settings(
     )
 
 
-async def run_demo(*, worker_timeout_seconds: float = WORKER_TIMEOUT_SECONDS) -> OrchestratorState:
-    """Run the scripted five-task plan and return the final graph state."""
-    settings = demo_settings(worker_timeout_seconds=worker_timeout_seconds)
-    graph = build_graph(
+def demo_graph(settings: OrchestratorSettings) -> OrchestratorGraph:
+    """The graph with fresh scripts; they are used up by one run."""
+    return build_graph(
         ScriptedModel([DEMO_PLAN, DEMO_REPLACEMENT], name="planner"),
         settings,
         worker_model=ScriptedModel.keyed(WORKER_SCRIPTS, key=task_script_key, name="workers"),
@@ -216,7 +215,14 @@ async def run_demo(*, worker_timeout_seconds: float = WORKER_TIMEOUT_SECONDS) ->
         synthesizer_model=ScriptedModel([SYNTHESIS], name="synthesizer"),
         tools=default_tools(),
     )
-    final = await graph.ainvoke({"objective": OBJECTIVE}, config=run_config(settings))
+
+
+async def run_demo(*, worker_timeout_seconds: float = WORKER_TIMEOUT_SECONDS) -> OrchestratorState:
+    """Run the scripted five-task plan and return the final graph state."""
+    settings = demo_settings(worker_timeout_seconds=worker_timeout_seconds)
+    final = await demo_graph(settings).ainvoke(
+        {"objective": OBJECTIVE}, config=run_config(settings)
+    )
     return cast(OrchestratorState, final)
 
 

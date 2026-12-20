@@ -1,15 +1,18 @@
 """Plain-text view of a run: its plan, a timeline built from the trace, and its final report.
 
-Used by the failure demo (:mod:`orchestrator.demo`) and by ``python -m orchestrator run``.
+Used by the failure demo (:mod:`orchestrator.demo`) and by ``python -m orchestrator run``, which
+also shows one :func:`render_step` line per graph step while the run is in progress.
 """
 
 import json
 import textwrap
+from collections.abc import Sequence
 from typing import Final
 
 from pydantic import JsonValue
 
-from orchestrator.schema import FailureKind, FinalReport, TaskStatus, TraceEvent
+from orchestrator.judge.judge import NODE_NAME as JUDGE_NODE
+from orchestrator.schema import FailureKind, FinalReport, TaskStatus, TraceEvent, Verdict
 from orchestrator.state import OrchestratorState
 from orchestrator.workers.worker import NODE_NAME as WORKER_NODE
 
@@ -99,6 +102,59 @@ def render_timeline(state: OrchestratorState) -> str:
     lines.append("")
     lines.extend(_render_report(report) if report is not None else ["No final report."])
     return "\n".join(lines)
+
+
+def render_step(state: OrchestratorState, events: Sequence[TraceEvent]) -> str | None:
+    """One line on the step that just added ``events`` and led to ``state``.
+
+    ``None`` for a step that recorded nothing, such as a judge pass after every worker failed.
+    Names and counts only: the reasons are in the timeline printed at the end.
+    """
+    if not events:
+        return None
+    tasks: dict[str, list[str]] = {}
+    for event in ordered_trace({**state, "trace": list(events)}):
+        tasks.setdefault(event.event, []).append(event.task_id or "")
+    parts = [
+        f"{text} {', '.join(tasks[name])}"
+        for name, text in (
+            ("attempt_succeeded", "finished"),
+            ("attempt_failed", "failed"),
+            ("result_rejected", "sent back"),
+            ("review_failed", "could not review"),
+            ("task_abandoned", "gave up on"),
+            ("task_reassigned", "replaced"),
+            ("reassignment_failed", "could not replace"),
+            ("task_dispatched", "started"),
+        )
+        if name in tasks
+    ]
+    plan = state.get("plan")
+    if "plan_accepted" in tasks and plan is not None:
+        parts.append(f"{len(plan.tasks)} task(s) planned")
+    if "planning_failed" in tasks:
+        parts.append("no usable plan")
+    if events[0].node == JUDGE_NODE:
+        parts.append(_accepted_so_far(state))
+    if "run_finished" in tasks:
+        parts.append("nothing left to run")
+    report = state.get("final_report")
+    if "run_synthesized" in tasks and report is not None:
+        parts.append(f"final report built, outcome {report.outcome.value}")
+    return f"{events[0].node}: {'; '.join(parts)}"
+
+
+def _accepted_so_far(state: OrchestratorState) -> str:
+    """Accepted results out of the tasks still wanted; a replaced task counts once."""
+    plan = state.get("plan")
+    replaced = {r.abandoned_id for r in state.get("reassignments", ()) if r.accepted}
+    wanted = {task.id for task in plan.tasks} - replaced if plan is not None else set()
+    accepted = [
+        task_id
+        for task_id, verdict in state.get("verdicts", {}).items()
+        if verdict.decision is Verdict.ACCEPT
+    ]
+    return f"{len(accepted)} of {len(wanted)} task(s) accepted so far"
 
 
 def _by_task(block: list[TraceEvent], position: dict[str, int]) -> list[TraceEvent]:

@@ -23,7 +23,7 @@ from orchestrator.observability import LogFormat, logging_to
 from orchestrator.providers import OpenAICompatibleModel, ProviderError
 from orchestrator.schema import RunOutcome, StopReason
 from orchestrator.state import OrchestratorState
-from orchestrator.timeline import render_timeline
+from orchestrator.timeline import render_step, render_timeline
 from orchestrator.tools import default_tools
 from orchestrator.tracing.export import write_run_trace
 
@@ -32,6 +32,8 @@ logger = logging.getLogger("orchestrator.cli")
 type Report = Callable[[int, str], None]
 """Shows the user one warning or error, given its logging level."""
 
+type OnStep = Callable[[OrchestratorState], None]
+
 EXIT_COMPLETE: Final = 0
 EXIT_INCOMPLETE: Final = 1
 """The run ended with a partial or failed outcome, hit its step limit, or lost its trace file."""
@@ -39,6 +41,24 @@ EXIT_NOT_STARTED: Final = 2
 """Nothing ran: bad arguments or settings, or the model server is not usable."""
 EXIT_INTERRUPTED: Final = 130
 """Ctrl+C, before or during the run. What the run had done by then is printed and traced."""
+
+
+class _Progress:
+    """Prints one line per completed graph step, so that a slow run does not look stuck."""
+
+    def __init__(self, err: TextIO) -> None:
+        self._err = err
+        self._step = 0
+        self._events_seen = 0
+
+    def __call__(self, state: OrchestratorState) -> None:
+        events = state.get("trace", [])[self._events_seen :]
+        # The first call brings the initial state, before any step.
+        line = render_step(state, events) if self._step else "planning"
+        if line is not None:
+            print(f"step {self._step}: {line}" if self._step else line, file=self._err, flush=True)
+        self._step += 1
+        self._events_seen += len(events)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -61,7 +81,10 @@ def _parser() -> argparse.ArgumentParser:
         "--trace-out", type=Path, metavar="PATH", help="also write the run to PATH as JSON"
     )
     run.add_argument(
-        "-v", "--verbose", action="store_true", help="log every agent decision to stderr"
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="log every agent decision to stderr (default: one line per step on a terminal)",
     )
     run.add_argument(
         "--log-format",
@@ -95,9 +118,12 @@ def main(
         else:
             print(f"{logging.getLevelName(level).lower()}: {message}", file=err)
 
+    # Progress is for someone watching; a redirected stderr keeps problems only.
+    watched = err.isatty() and not args.verbose and log_format == "text"
+    progress = _Progress(err) if watched else None
     level = logging.INFO if args.verbose else logging.WARNING
     with logging_to(err, log_format=log_format, level=level):
-        return _run(args.objective, args.trace_out, out, report, transport)
+        return _run(args.objective, args.trace_out, out, report, transport, progress)
 
 
 def _run(
@@ -106,6 +132,7 @@ def _run(
     out: TextIO,
     report: Report,
     transport: httpx.AsyncBaseTransport | None,
+    progress: OnStep | None,
 ) -> int:
     def refuse(message: str) -> int:
         report(logging.ERROR, message)
@@ -137,6 +164,8 @@ def _run(
     def keep(state: OrchestratorState) -> None:
         nonlocal latest
         latest = state
+        if progress is not None:
+            progress(state)
 
     try:
         run = asyncio.run(_check_and_run(objective, model, settings, report, keep))
@@ -158,7 +187,7 @@ async def _check_and_run(
     model: OpenAICompatibleModel,
     settings: OrchestratorSettings,
     report: Report,
-    on_step: Callable[[OrchestratorState], None],
+    on_step: OnStep,
 ) -> GraphRun:
     """Raises :class:`ProviderError` only from the check; during the run, nodes record them."""
     available = await model.list_models()
