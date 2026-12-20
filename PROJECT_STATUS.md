@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-19 (session 16)
+Last updated: 2026-12-20 (session 17)
 
 ## Objective
 
@@ -22,7 +22,7 @@ src/orchestrator/
                    (Pydantic, frozen, extra fields rejected)
   state.py         OrchestratorState TypedDict with reducers for parallel writes
   cli.py           python -m orchestrator run "<objective>" [--trace-out PATH] [--verbose]
-                   [--log-format text|json]: server check, run, timeline + report; exit 0 complete, 1 incomplete, 2 not started
+                   [--log-format text|json]: server check, run, timeline + report; exit 0 complete, 1 incomplete, 2 not started, 130 interrupted
   observability.py log_context (run id, node, task id, attempt in a context variable), JSON and
                    text formatters, logging_to(stream)
   timeline.py      render_timeline(state): plain text from the plan, trace and FinalReport
@@ -69,7 +69,7 @@ src/orchestrator/
                    list_models() as a one-request usability check
     factory.py     build_model(settings) for the openai_compatible provider
   tracing/
-    export.py      RunTrace (schema_version 3, mirrors OrchestratorState), build / dump / write /
+    export.py      RunTrace (schema_version 4, mirrors OrchestratorState plus `stopped`), build / dump / write /
                    load_run_trace, typed errors for malformed files and unknown versions
     graph_doc.py   render_mermaid(graph); python -m orchestrator.tracing.graph_doc rewrites the
                    mermaid block in docs/graph.md
@@ -201,6 +201,12 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   years 1-9999 refused. A worker uses both tools in one attempt, and is refused the one its task does
   not list. 34 new test cases; ADR 0010, section 6. The failure demo is unchanged.
 
+- 2026-12-20 (session 17): `run` keeps its state on Ctrl+C: timeline up to the last completed step, trace
+  written, exit code 130. `run_objective(on_step=...)` hands out the state after each step and lets the
+  cancellation through; `GraphRun.finished` became `GraphRun.stopped` (`step_limit` / `interrupted` /
+  `None`), which the run trace records (schema version 4). 9 new test cases, with a real SIGINT raised
+  in each kind of model call; ADR 0008, section 6.
+
 ## Remaining tasks
 
 - A live run against Ollama (or any OpenAI-compatible server) once one is available here.
@@ -211,8 +217,7 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
 - Run trace: events are exported in state order (parallel workers' events are grouped per worker,
   not sorted by timestamp); `results` and `verdicts` hold the latest attempt only (earlier ones are
   in `trace` and `task_failures`); failure messages are verbatim exception text, so with a real
-  provider they could name an endpoint; a run stopped by the step limit is exported without a final
-  report, and nothing in the file says that the limit was the reason;
+  provider they could name an endpoint;
   the loader validates fields but not reducer invariants. No migration code: any layout change
   bumps `schema_version`.
 - `docs/graph.md` shows the `Send` fan-out as one dotted edge to a single `worker` node; a
@@ -230,7 +235,8 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
 - Each dependency layer and each retry round costs three graph steps (scheduler, worker, judge),
   plus planner and synthesizer once, so `ORCH_MAX_GRAPH_STEPS=50` allows ~15 rounds; hitting it
   ends the run without synthesis (`run_objective` keeps the state, plain `graph.ainvoke` raises).
-- The `run` command shows no progress without `--verbose`, and Ctrl+C loses the run's state.
+- The `run` command shows no progress without `--verbose`. After Ctrl+C the results of the step in
+  progress are lost, including those of parallel workers that had finished; SIGTERM is not handled.
 - Tools run only when the graph is built with a registry (`run` and the demo pass the
   calculator). ADR 0010 still says the demo runs without a registry (kept as a historical
   record). The demo's tool loop is scripted, so it shows the loop and the timeline, not how a
@@ -256,6 +262,10 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-20 (session 17): `pytest` 473 passed, `ruff check`, `ruff format --check`, `mypy src` (33
+source files) clean; `python -m orchestrator.demo --trace-out` ends `complete`. Docker image not
+rebuilt locally (Docker Desktop not running); CI builds it on push. No live model run.
 
 2026-12-19 (session 16): `pytest` 464 passed, `ruff check`, `ruff format --check`, `mypy src` (33
 source files) clean; `python -m orchestrator.demo` ends `complete`. Docker image not rebuilt locally
@@ -349,7 +359,7 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
   no migrations; the trace flag belongs to the demo, not to `ORCH_*` settings; the graph diagram is
   generated and a test compares it with the committed doc instead of rewriting it.
 - ADR 0008: the server is checked once before a run and never retried there; a model missing from
-  `/models` is a warning; exit 0 only for `complete`; a step-limited run keeps its state.
+  `/models` is a warning; exit 0 only for `complete`; a step-limited or interrupted run keeps its state.
 - ADR 0010: tools are opt-in per graph; one attempt is a bounded loop of `WorkerTurn` replies under
   the attempt timeout; refused calls count against `ORCH_MAX_TOOL_CALLS`; tool problems are data
   for the model, not attempt failures; the planner must stay inside the registry.
@@ -361,15 +371,12 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-2. Keep the state when a run is interrupted (Ctrl+C loses it today).
-3. Say in the run trace that the step limit stopped a run (today it is only a missing final report).
+2. Progress output for `run` without `--verbose`, so that a long run does not look stuck.
+3. Strip a leading `<think>` block from replies before parsing the JSON (reasoning models).
 
 ## Exact next step
 
-Make `run` survive Ctrl+C: `run_objective` already keeps the last state when the step limit ends a
-run; do the same when the run is cancelled, so `--trace-out` is written and the timeline so far is
-printed before exiting with code 130. Record why the run stopped (`step_limit`, `interrupted`) in the
-trace, which means a new trace `schema_version`. Test it in-process with
-`signal.raise_signal(SIGINT)` from a scripted model, which works on Windows and Linux (browser-agent's
-interrupt test does this). browser-agent's `RunTraceRecorder.abandon` is the pattern: write
-synchronously, never hide the original exception.
+Show progress in `run`: when stderr is a terminal, print one line per completed graph step (for
+example `step 4: judge, 2 of 3 tasks accepted`), using the `on_step` callback `run_objective` now has.
+Nothing when stderr is redirected, with `--verbose` or with `--log-format json`. Keep the wording in
+`timeline.py`, test it on a list of states and once through `main` with a stream whose `isatty` is true.

@@ -1,24 +1,33 @@
 """``python -m orchestrator run`` against a scripted server; no language model is involved."""
 
+import asyncio
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
 import pytest
 
-from orchestrator.cli import EXIT_COMPLETE, EXIT_INCOMPLETE, EXIT_NOT_STARTED, main
-from orchestrator.schema import RunOutcome, TaskStatus
+from orchestrator.cli import (
+    EXIT_COMPLETE,
+    EXIT_INCOMPLETE,
+    EXIT_INTERRUPTED,
+    EXIT_NOT_STARTED,
+    main,
+)
+from orchestrator.schema import RunOutcome, StopReason, TaskStatus
 from orchestrator.tracing import load_run_trace
 from tests.fake_server import FakeServer, reply
 
 type Handler = Callable[[httpx.Request], httpx.Response]
+type AsyncHandler = Callable[[httpx.Request], Awaitable[httpx.Response]]
 
 
 @pytest.fixture(autouse=True)
@@ -35,7 +44,7 @@ def configured(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ORCH_MODEL_MAX_RETRIES", "0")
 
 
-def run(*argv: str, handler: Handler | None = None) -> tuple[int, str, str]:
+def run(*argv: str, handler: Handler | AsyncHandler | None = None) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     code = main(
         ["run", *argv],
@@ -121,8 +130,97 @@ def test_step_limit_keeps_the_work_done_so_far(
     assert "No final report." in out
     trace = load_run_trace(path)
     assert trace.final_report is None
+    assert trace.stopped is StopReason.STEP_LIMIT
     assert set(trace.results) == {"facts", "risks"}
     assert trace.task_status["brief"] is TaskStatus.PENDING
+
+
+def interrupt_at(schema: str | None, *, text: bytes = b"") -> AsyncHandler:
+    """Answers like :class:`FakeServer`, but presses Ctrl+C on the first matching request and
+    leaves that one unanswered."""
+    server = FakeServer()
+    pressed = False
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal pressed
+        if not pressed and schema_of(request) == schema and text in request.content:
+            pressed = True
+            signal.raise_signal(signal.SIGINT)
+            await asyncio.sleep(60)
+        return server(request)
+
+    return handler
+
+
+@pytest.mark.usefixtures("configured")
+def test_ctrl_c_keeps_the_work_done_so_far(tmp_path: Path) -> None:
+    path = tmp_path / "run.json"
+    handler = interrupt_at("WorkerOutput", text=b"Task id: brief")
+    code, out, err = run("Write a short brief", "--trace-out", str(path), handler=handler)
+
+    assert code == EXIT_INTERRUPTED
+    assert err == "error: the run was interrupted; it is shown up to its last completed step\n"
+    assert "facts attempt 1: verdict accept" in out
+    assert "dispatch brief attempt 1  [pending -> running]" in out
+    assert "No final report." in out
+    assert f"Run trace written to {path}" in out
+    trace = load_run_trace(path)
+    assert trace.stopped is StopReason.INTERRUPTED
+    assert trace.final_report is None
+    assert set(trace.results) == {"facts", "risks"}
+    assert trace.task_status["brief"] is TaskStatus.RUNNING
+    assert trace.task_failures == (), "an interrupted attempt is not a failed one"
+
+
+@pytest.mark.usefixtures("configured")
+@pytest.mark.parametrize(
+    ("schema", "results"),
+    [
+        ("Plan", set()),
+        ("JudgeOutput", {"facts", "risks"}),
+        ("SynthesisOutput", {"facts", "risks", "brief"}),
+    ],
+)
+def test_ctrl_c_ends_the_run_in_every_model_call(
+    tmp_path: Path, schema: str, results: set[str]
+) -> None:
+    path = tmp_path / "run.json"
+    code, out, _ = run(
+        "Write a short brief", "--trace-out", str(path), handler=interrupt_at(schema)
+    )
+
+    assert code == EXIT_INTERRUPTED
+    assert "No final report." in out
+    trace = load_run_trace(path)
+    assert trace.stopped is StopReason.INTERRUPTED
+    assert set(trace.results) == results
+    assert trace.review_failures == ()
+    assert trace.planner_failures == ()
+
+
+@pytest.mark.usefixtures("configured")
+def test_ctrl_c_during_the_server_check_leaves_no_trace(tmp_path: Path) -> None:
+    path = tmp_path / "run.json"
+    code, out, err = run(
+        "Write a short brief", "--trace-out", str(path), handler=interrupt_at(None)
+    )
+
+    assert (code, out) == (EXIT_INTERRUPTED, "")
+    assert err == "error: interrupted before the run started\n"
+    assert not path.exists()
+
+
+@pytest.mark.usefixtures("configured")
+def test_ctrl_c_is_still_reported_when_the_trace_cannot_be_written(tmp_path: Path) -> None:
+    (tmp_path / "file").write_text("", encoding="utf-8")
+    path = tmp_path / "file" / "run.json"
+    code, _, err = run(
+        "Write a short brief", "--trace-out", str(path), handler=interrupt_at("JudgeOutput")
+    )
+
+    assert code == EXIT_INTERRUPTED
+    assert "the run was interrupted" in err
+    assert "could not write the run trace" in err
 
 
 @pytest.mark.usefixtures("configured")

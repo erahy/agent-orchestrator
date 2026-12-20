@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-15
+- Amended: 2026-12-20 (section 6: Ctrl+C)
 
 ## Context
 
@@ -52,10 +53,30 @@ pydantic's default text repeats the rejected input, which can include the API ke
 `render_timeline` moved from `demo.py` to `orchestrator/timeline.py` unchanged apart from lines for
 rejected plans, so the demo and real runs are read the same way.
 
+### 6. Ctrl+C keeps the state too (2026-12-20)
+
+An interrupted run is the case where the work done so far matters most: it was probably stopped
+because it was slow or going wrong. The command prints the timeline, writes the trace and exits with
+130, the shell convention for SIGINT. Interrupted during the server check, it exits with 130 and
+writes nothing, because there is no run.
+
+`run_objective` does not catch the cancellation. Returning a `GraphRun` from a cancelled coroutine
+would break callers that cancel it on purpose (`asyncio.timeout`, a task group). It takes an `on_step`
+callback instead, which hands out the state after each step, and the command keeps the last one.
+
+The trace says why a run ended early: `stopped` is `step_limit` or `interrupted`. No node runs after a
+run is stopped, so this cannot be part of the graph state; it is the one field of `RunTrace` besides
+`schema_version` that does not mirror a state key (ADR 0007). The schema version is now 4.
+
+Considered and rejected: following per-node updates so that a worker that finished inside an
+interrupted step is kept. It would mean applying the state reducers outside LangGraph, and the saved
+state would be one that no completed step of the graph ever had.
+
 ## Consequences
 
 - The command has been run over a real local HTTP connection, but against a scripted server, not a
   language model.
 - Nothing is printed while a run is in progress unless `--verbose` is given. Verbose output is plain
   log lines; structured logs are a separate step.
-- Interrupting a run with Ctrl+C loses its state.
+- After Ctrl+C the results of the step in progress are lost, including those of parallel workers that
+  had already finished. Only SIGINT is handled; SIGTERM (`docker stop`) still loses the state.

@@ -21,7 +21,8 @@ from orchestrator.config import OrchestratorSettings
 from orchestrator.graph import GraphRun, build_graph, run_objective
 from orchestrator.observability import LogFormat, logging_to
 from orchestrator.providers import OpenAICompatibleModel, ProviderError
-from orchestrator.schema import RunOutcome
+from orchestrator.schema import RunOutcome, StopReason
+from orchestrator.state import OrchestratorState
 from orchestrator.timeline import render_timeline
 from orchestrator.tools import default_tools
 from orchestrator.tracing.export import write_run_trace
@@ -36,6 +37,8 @@ EXIT_INCOMPLETE: Final = 1
 """The run ended with a partial or failed outcome, hit its step limit, or lost its trace file."""
 EXIT_NOT_STARTED: Final = 2
 """Nothing ran: bad arguments or settings, or the model server is not usable."""
+EXIT_INTERRUPTED: Final = 130
+"""Ctrl+C, before or during the run. What the run had done by then is printed and traced."""
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -49,7 +52,8 @@ def _parser() -> argparse.ArgumentParser:
         description=(
             "Runs OBJECTIVE on the OpenAI-compatible server set by ORCH_MODEL_* and prints the "
             "timeline and final report. Exit codes: 0 every task accepted and synthesized, 1 "
-            "partial, failed or stopped run, 2 nothing was run (arguments, settings, server)."
+            "partial, failed or stopped run, 2 nothing was run (arguments, settings, server), 130 "
+            "interrupted with Ctrl+C."
         ),
     )
     run.add_argument("objective", help="What the agents should achieve, in plain language.")
@@ -128,8 +132,19 @@ def _run(
         )
 
     model = OpenAICompatibleModel.from_settings(settings, transport=transport)
+    latest: OrchestratorState | None = None
+
+    def keep(state: OrchestratorState) -> None:
+        nonlocal latest
+        latest = state
+
     try:
-        run = asyncio.run(_check_and_run(objective, model, settings, report))
+        run = asyncio.run(_check_and_run(objective, model, settings, report, keep))
+    except KeyboardInterrupt:
+        if latest is None:
+            report(logging.ERROR, "interrupted before the run started")
+            return EXIT_INTERRUPTED
+        run = GraphRun(latest, stopped=StopReason.INTERRUPTED)
     except ProviderError as error:
         return refuse(
             f"the model server at {settings.model_base_url} is not usable: {error}. Start it "
@@ -139,7 +154,11 @@ def _run(
 
 
 async def _check_and_run(
-    objective: str, model: OpenAICompatibleModel, settings: OrchestratorSettings, report: Report
+    objective: str,
+    model: OpenAICompatibleModel,
+    settings: OrchestratorSettings,
+    report: Report,
+    on_step: Callable[[OrchestratorState], None],
 ) -> GraphRun:
     """Raises :class:`ProviderError` only from the check; during the run, nodes record them."""
     available = await model.list_models()
@@ -151,7 +170,7 @@ async def _check_and_run(
             f"it lists: {', '.join(available) or 'none'}",
         )
     graph = build_graph(model, settings, tools=default_tools())
-    return await run_objective(graph, objective, settings)
+    return await run_objective(graph, objective, settings, on_step=on_step)
 
 
 def _finish(
@@ -164,7 +183,9 @@ def _finish(
     print(render_timeline(run.state), file=out)
     final = run.state.get("final_report")
     complete = final is not None and final.outcome is RunOutcome.COMPLETE
-    if not run.finished:
+    if run.stopped is StopReason.INTERRUPTED:
+        report(logging.ERROR, "the run was interrupted; it is shown up to its last completed step")
+    elif run.stopped is StopReason.STEP_LIMIT:
         report(
             logging.ERROR,
             f"the run was stopped after {settings.max_graph_steps} graph steps "
@@ -172,9 +193,12 @@ def _finish(
         )
     if trace_out is not None:
         try:
-            write_run_trace(run.state, trace_out)
+            write_run_trace(run.state, trace_out, stopped=run.stopped)
         except OSError as error:
             report(logging.ERROR, f"could not write the run trace: {error}")
-            return EXIT_INCOMPLETE
-        print(f"\nRun trace written to {trace_out}", file=out)
+            complete = False
+        else:
+            print(f"\nRun trace written to {trace_out}", file=out)
+    if run.stopped is StopReason.INTERRUPTED:
+        return EXIT_INTERRUPTED
     return EXIT_COMPLETE if complete else EXIT_INCOMPLETE

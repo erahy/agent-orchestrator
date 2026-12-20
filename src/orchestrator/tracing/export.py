@@ -1,11 +1,12 @@
-"""Run trace export: everything a finished run left in the graph state, as one JSON file.
+"""Run trace export: everything a run left in the graph state, as one JSON file.
 
 :func:`build_run_trace` copies a final :class:`OrchestratorState` into a :class:`RunTrace`,
 :func:`write_run_trace` writes it and :func:`load_run_trace` reads it back, so
 ``load_run_trace(path) == build_run_trace(state)`` after ``write_run_trace(state, path)``.
 
 The file is UTF-8 JSON with sorted keys, two-space indentation and ``\\n`` line endings. It holds
-only what the state holds: no file paths, host names, settings or environment variables.
+what the state holds and why the run stopped early, if it did: no file paths, host names, settings
+or environment variables.
 Timestamps are the ones the nodes recorded, so two runs of the same plan give files that differ
 only in their ``run_id`` and ``timestamp`` values (and in ``elapsed_ms`` trace details). See
 docs/adr/0007-run-trace-export-and-graph-doc.md.
@@ -25,6 +26,7 @@ from orchestrator.schema import (
     PlannerFailure,
     Reassignment,
     ReviewFailure,
+    StopReason,
     TaskFailure,
     TaskId,
     TaskStatus,
@@ -33,7 +35,7 @@ from orchestrator.schema import (
 )
 from orchestrator.state import OrchestratorState
 
-SCHEMA_VERSION: Final = 3
+SCHEMA_VERSION: Final = 4
 """Version of the ``run.json`` layout. Raise it whenever a field is added, removed or changes
 meaning; :func:`load_run_trace` refuses every other version."""
 
@@ -59,11 +61,15 @@ class UnsupportedRunTraceVersionError(RunTraceError):
 
 
 class RunTrace(BaseModel):
-    """One finished run. Field names and meanings are those of :class:`OrchestratorState`."""
+    """One run, finished or stopped early.
+
+    Except for ``schema_version`` and ``stopped``, field names and meanings are those of
+    :class:`OrchestratorState`.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    schema_version: Literal[3] = SCHEMA_VERSION
+    schema_version: Literal[4] = SCHEMA_VERSION
     run_id: NonEmptyStr | None = None
     """Matches the ``run_id`` of the run's log lines; ``None`` for a graph invoked directly."""
     objective: NonEmptyStr
@@ -84,10 +90,17 @@ class RunTrace(BaseModel):
     """Every trace event in the order the state holds them. Events of workers that ran in the
     same step have no meaningful order between them."""
     final_report: FinalReport | None = None
+    stopped: StopReason | None = None
+    """Why the run ended early; ``None`` when the graph ran to its end. Tasks still ``running`` in
+    ``task_status`` were in progress at that moment."""
 
 
-def build_run_trace(state: OrchestratorState) -> RunTrace:
-    """Copy a final graph state into a :class:`RunTrace`; keys the run never wrote are empty."""
+def build_run_trace(state: OrchestratorState, *, stopped: StopReason | None = None) -> RunTrace:
+    """Copy a graph state into a :class:`RunTrace`; keys the run never wrote are empty.
+
+    ``stopped`` is :attr:`GraphRun.stopped <orchestrator.graph.GraphRun.stopped>`: the state
+    cannot hold it, because no node runs after a run has been stopped.
+    """
     return RunTrace(
         run_id=state.get("run_id"),
         objective=state["objective"],
@@ -101,6 +114,7 @@ def build_run_trace(state: OrchestratorState) -> RunTrace:
         reassignments=tuple(state.get("reassignments", ())),
         trace=tuple(state.get("trace", ())),
         final_report=state.get("final_report"),
+        stopped=stopped,
     )
 
 
@@ -110,10 +124,12 @@ def dump_run_trace(run_trace: RunTrace) -> str:
     return json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
-def write_run_trace(state: OrchestratorState, path: Path) -> RunTrace:
+def write_run_trace(
+    state: OrchestratorState, path: Path, *, stopped: StopReason | None = None
+) -> RunTrace:
     """Write the run in ``state`` to ``path`` (created or overwritten, parent directories
     created) and return what was written."""
-    run_trace = build_run_trace(state)
+    run_trace = build_run_trace(state, stopped=stopped)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(dump_run_trace(run_trace), encoding="utf-8", newline="\n")
     return run_trace

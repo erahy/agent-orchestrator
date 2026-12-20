@@ -102,7 +102,7 @@ run has been verified yet. Everything marked *planned* below is not implemented.
   See [ADR 0002](docs/adr/0002-worker-execution.md) and the generated diagram with an
   explanation of every node and edge in [docs/graph.md](docs/graph.md).
 - **Run trace and graph diagram** (`orchestrator.tracing`): `write_run_trace(state, path)` writes
-  everything a finished run left in the state to one versioned JSON file and `load_run_trace(path)`
+  everything a run left in the state to one versioned JSON file and `load_run_trace(path)`
   reads it back as a `RunTrace` (see [Run trace](#run-trace)); `render_mermaid(graph)` returns the
   Mermaid source of the compiled graph, which a test keeps identical to the diagram in
   [docs/graph.md](docs/graph.md). See
@@ -300,6 +300,11 @@ The `run_id` is also in the run trace.
 | 0 | outcome `complete` |
 | 1 | outcome `partial` or `failed`, the run hit `ORCH_MAX_GRAPH_STEPS` (the timeline up to that point is still printed and traced), or the trace file could not be written |
 | 2 | nothing was run: arguments, settings, or the model server |
+| 130 | interrupted with Ctrl+C; the timeline up to the last completed step is still printed and traced |
+
+A step is completed when all of its parallel workers are, so after Ctrl+C the result of a worker that
+had finished while its neighbour was still running is not kept. Tasks that were in progress are left
+as `running`.
 
 The same from Python:
 
@@ -536,7 +541,8 @@ The file has one key per key of the graph state plus `schema_version`. This is t
   },
   "review_failures": [],
   "run_id": null,
-  "schema_version": 3,
+  "schema_version": 4,
+  "stopped": null,
   "task_failures": [
     {
       "attempt": 1,
@@ -615,13 +621,15 @@ above. What to know when reading it:
   ran in the same step are grouped per worker, not sorted by timestamp.
 - `run_id` matches the run's log lines. It is set by `run_objective` (so by the `run` command) and
   `null` here because the demo invokes the graph directly.
+- `stopped` is `null` when the graph ran to its end, `"step_limit"` when `ORCH_MAX_GRAPH_STEPS` ended
+  the run and `"interrupted"` after Ctrl+C. `write_run_trace` takes it as an argument.
 - Timestamps are UTC, as recorded by the nodes; they and `elapsed_ms` are the only values that
   differ between two demo runs.
-- The file contains what the run's state contains and nothing about the machine: no paths, host
+- Apart from `stopped`, the file contains what the run's state contains and nothing about the machine: no paths, host
   name, settings or environment variables. Failure messages are the text of the exception that
   was caught, so with a real provider they can name the endpoint that failed.
 - `load_run_trace` raises `UnsupportedRunTraceVersionError` for any `schema_version` other than
-  3 and `MalformedRunTraceError` for a file that is not JSON or does not match the schema
+  4 and `MalformedRunTraceError` for a file that is not JSON or does not match the schema
   (unknown keys included); both derive from `RunTraceError`.
 
 ## Layout

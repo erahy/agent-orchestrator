@@ -14,6 +14,7 @@ replacement (``reassign``); the synthesizer combines the accepted results into a
 ``FinalReport``. Only this module and :mod:`orchestrator.state` import LangGraph.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 from uuid import uuid4
@@ -33,6 +34,7 @@ from orchestrator.planning.planner import PlannerNode
 from orchestrator.planning.reassignment import NODE_NAME as REASSIGN_NODE
 from orchestrator.planning.reassignment import ReassignNode
 from orchestrator.providers.base import StructuredModel
+from orchestrator.schema import StopReason
 from orchestrator.state import OrchestratorState
 from orchestrator.synthesis.synthesizer import NODE_NAME as SYNTHESIZER_NODE
 from orchestrator.synthesis.synthesizer import SynthesizerNode
@@ -52,9 +54,9 @@ class GraphRun:
     """The state a run left behind."""
 
     state: OrchestratorState
-    finished: bool
-    """False when the step limit stopped the run; ``state`` is then the state after the last
-    completed step and has no final report."""
+    stopped: StopReason | None = None
+    """Why the run ended early; ``state`` is then the state after the last completed step.
+    ``None`` when the graph ran to its end."""
 
 
 def build_graph(
@@ -160,21 +162,33 @@ def run_config(settings: OrchestratorSettings) -> RunnableConfig:
 
 
 async def run_objective(
-    graph: OrchestratorGraph, objective: str, settings: OrchestratorSettings
+    graph: OrchestratorGraph,
+    objective: str,
+    settings: OrchestratorSettings,
+    *,
+    on_step: Callable[[OrchestratorState], None] | None = None,
 ) -> GraphRun:
     """Run ``objective`` to the end or to the step limit, keeping the state in both cases.
 
     ``graph.ainvoke`` raises ``GraphRecursionError`` at the limit and the work done so far is
     lost with it; following the state after each step keeps it. Every run gets a random
     ``run_id``, kept in the state and on the run's log lines.
+
+    A cancelled run raises ``CancelledError`` like any other coroutine and returns nothing. Pass
+    ``on_step`` to keep its work: it receives the initial state and then the state after each
+    completed step.
     """
     run_id = uuid4().hex[:12]
     state = OrchestratorState(objective=objective, run_id=run_id)
     config = run_config(settings)
     with log_context(run_id=run_id):
+        if on_step is not None:
+            on_step(state)
         try:
             async for values in graph.astream(state, config=config, stream_mode="values"):
                 state = cast(OrchestratorState, values)
+                if on_step is not None:
+                    on_step(state)
         except GraphRecursionError:
-            return GraphRun(state, finished=False)
-    return GraphRun(state, finished=True)
+            return GraphRun(state, stopped=StopReason.STEP_LIMIT)
+    return GraphRun(state)

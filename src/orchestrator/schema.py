@@ -300,6 +300,15 @@ class UnresolvedIssue(_Model):
     detail: NonEmptyStr
 
 
+class StopReason(StrEnum):
+    """Why a run ended before the graph did."""
+
+    STEP_LIMIT = "step_limit"
+    """The run used up ``ORCH_MAX_GRAPH_STEPS``."""
+    INTERRUPTED = "interrupted"
+    """The run was cancelled, for example with Ctrl+C."""
+
+
 class RunOutcome(StrEnum):
     COMPLETE = "complete"
     """Every task's result (or its accepted replacement's) was accepted and the synthesis
