@@ -5,10 +5,10 @@ One :meth:`OpenAICompatibleModel.generate` call is one logical model call:
 - The JSON schema of the requested Pydantic model goes into the system prompt, and the request
   carries a ``response_format`` (``json_schema``, ``json_object`` or none, from settings), so a
   server that ignores ``response_format`` still sees the contract.
-- The reply's message content (one surrounding Markdown code fence is removed) is validated into
-  the schema. Bad JSON, a schema mismatch, or a reply without choices or content raises
-  :class:`InvalidModelOutputError`, which the calling node turns into a re-ask or a retry. The
-  provider never re-asks by itself.
+- The reply's message content (one leading, closed ``<think>...</think>`` block and one
+  surrounding Markdown code fence are removed) is validated into the schema. Bad JSON, a schema
+  mismatch, or a reply without choices or content raises :class:`InvalidModelOutputError`, which
+  the calling node turns into a re-ask or a retry. The provider never re-asks by itself.
 - HTTP 429, 5xx and transport errors (connection failures, request timeouts) are retried with
   exponential backoff, ``max_retries`` times; then :class:`ProviderUnavailableError`. Any other
   4xx raises :class:`ProviderRequestError` at once.
@@ -51,6 +51,7 @@ CHECK_TIMEOUT_SECONDS: Final = 10.0
 
 _DETAIL_LIMIT: Final = 300
 _FENCE = re.compile(r"\A\s*```[A-Za-z0-9_-]*[ \t]*\r?\n(?P<body>.*?)\r?\n?\s*```\s*\Z", re.DOTALL)
+_THINK = re.compile(r"\A\s*<think>.*?</think>", re.DOTALL)
 
 SCHEMA_INSTRUCTIONS = """\
 Respond with one JSON object that validates against the JSON schema below. Output only that \
@@ -139,7 +140,7 @@ class OpenAICompatibleModel:
         body = self.request_body(messages, schema)
         payload = await self._post(body)
         content, finish_reason = _reply_content(payload, schema.__name__)
-        text = strip_code_fence(content)
+        text = strip_code_fence(strip_reasoning(content))
         try:
             return schema.model_validate_json(text)
         except ValidationError as error:
@@ -246,6 +247,15 @@ class OpenAICompatibleModel:
         if len(text) > _DETAIL_LIMIT:
             text = text[:_DETAIL_LIMIT] + "..."
         return text
+
+
+def strip_reasoning(text: str) -> str:
+    """Remove one closed ``<think>...</think>`` block at the very start of a reply, if present.
+
+    Local reasoning models often send their reasoning first. An unclosed block is left in place,
+    so the reply stays invalid output and is retried; ``<think>`` anywhere else is untouched.
+    """
+    return _THINK.sub("", text, count=1)
 
 
 def strip_code_fence(text: str) -> str:

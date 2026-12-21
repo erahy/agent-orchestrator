@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-20 (session 18)
+Last updated: 2026-12-21 (session 19)
 
 ## Objective
 
@@ -210,6 +210,10 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   step on stderr, only when it is a terminal and without `--verbose` or `--log-format json`.
   `run_objective(on_step=...)` no longer reports LangGraph's echo of the input as a step. `demo_graph()`
   split out of `run_demo`. 6 new test cases; ADR 0008, section 7.
+- 2026-12-21 (session 19): `strip_reasoning` in `providers/openai_compatible.py` removes one closed
+  `<think>...</think>` block at the very start of a reply before the code fence and the JSON are read
+  (local reasoning models send one). An unclosed block, or one after other text, stays invalid output
+  and is retried. 7 new test cases; ADR 0005 limitation updated.
 
 ## Remaining tasks
 
@@ -259,7 +263,8 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   timeout (60 s) equals the default HTTP request timeout, so a request that uses all of it leaves no
   time for a transport retry. The defaults (30 s for workers and judge, 60 s for planner and
   synthesizer) are likely too short for a local CPU model.
-- Reasoning-model `<think>` blocks before the JSON are not stripped (only code fences).
+- Only one leading, closed `<think>` block is removed; a model that streams reasoning without the tags, or
+  puts prose between the block and the JSON, still fails validation and is retried.
 - One httpx client per `generate` call; no connection reuse between calls.
 - Log lines get their context while they are formatted, so a `QueueHandler` in a host application
   would lose it. Argparse errors stay plain text with `--log-format json`.
@@ -267,6 +272,10 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-21 (session 19): `pytest` 484 passed, `ruff check`, `ruff format --check`, `mypy src` (33
+source files) clean. Docker image not rebuilt locally (Docker Desktop not running); CI builds it on
+push. No live model run.
 
 2026-12-20 (session 18): `pytest` 479 passed, `ruff check`, `ruff format --check`, `mypy src` (33
 source files) clean. Docker image not rebuilt locally (Docker Desktop not running); CI builds it on
@@ -380,12 +389,12 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-2. Strip a leading `<think>` block from replies before parsing the JSON (reasoning models).
+2. Reuse one HTTP connection pool for every model call of a run instead of one client per call.
 
 ## Exact next step
 
-Strip one leading `<think>...</think>` block from a reply before its JSON is parsed, in
-`providers/openai_compatible.py` next to the code-fence handling, because local reasoning models often
-send one. Only at the start of the reply, and only when it is closed; an unclosed block stays an invalid
-output, which is retried. Cover: block then JSON, block then fenced JSON, unclosed block, and `<think>`
-inside a JSON string (must be untouched).
+Reuse one `httpx.AsyncClient` for all calls of an `OpenAICompatibleModel`: create it lazily on the first
+`generate` / `list_models`, close it in an `aclose()` that `run` calls in a `finally` (also on Ctrl+C and
+on a step limit), and keep a model usable after `aclose()` by creating a new client. Cover: two calls
+share one client (count transport opens on the fake server), `aclose()` twice is safe, and the `run`
+command closes the client on success, failure and interrupt.

@@ -95,3 +95,6 @@ which needs scripts and is built in code.
   the README example raises them.
 - Reasoning models that put text before the JSON (for example a `<think>` block) are not handled
   beyond fence stripping; their replies fail validation and are re-asked or retried.
+  (Changed on 2026-12-21: one closed `<think>...</think>` block at the very start of a reply is
+  removed before the fence and the JSON are read. An unclosed block, or one after other text, is
+  still invalid output.)

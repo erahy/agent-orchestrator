@@ -23,7 +23,7 @@ from orchestrator.providers import (
     StructuredModel,
     build_model,
 )
-from orchestrator.providers.openai_compatible import strip_code_fence
+from orchestrator.providers.openai_compatible import strip_code_fence, strip_reasoning
 from orchestrator.schema import RunOutcome, TaskStatus
 from tests.fake_server import PLAN, FakeServer, completion, reply
 
@@ -172,6 +172,30 @@ def test_fenced_or_padded_json_is_accepted(content: str) -> None:
 def test_strip_code_fence_leaves_unfenced_text_alone() -> None:
     assert strip_code_fence('{"a": "```"}') == '{"a": "```"}'
     assert strip_code_fence("text ```json\n{}\n```") == "text ```json\n{}\n```"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '<think>The user wants 7.</think>{"value": 7}',
+        '\n<think>\nStep 1: {"value": 1}\n</think>\n\n{"value": 7}\n',
+        '<think>plan</think>\n```json\n{"value": 7}\n```',
+    ],
+)
+def test_leading_reasoning_block_is_removed(content: str) -> None:
+    assert generate(make_model(Recorder(reply(content)))) == Answer(value=7)
+
+
+def test_unclosed_reasoning_block_is_invalid_output() -> None:
+    with pytest.raises(InvalidModelOutputError) as excinfo:
+        generate(make_model(Recorder(reply('<think>still thinking {"value": 7}'))))
+    assert excinfo.value.raw_output.startswith("<think>")
+
+
+def test_strip_reasoning_only_touches_a_leading_block() -> None:
+    assert strip_reasoning('{"a": "<think>x</think>"}') == '{"a": "<think>x</think>"}'
+    assert strip_reasoning('text <think>x</think>{"a": 1}') == 'text <think>x</think>{"a": 1}'
+    assert strip_reasoning("<think>a</think><think>b</think>{}") == "<think>b</think>{}"
 
 
 def test_invalid_json_raises_invalid_model_output() -> None:

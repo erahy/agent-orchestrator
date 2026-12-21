@@ -340,7 +340,8 @@ print(final["final_report"])
 Every request puts the JSON schema of the expected output in the system prompt and, by default,
 also sends it as `response_format: {"type": "json_schema", ...}`. If a server rejects that, set
 `ORCH_MODEL_RESPONSE_FORMAT=json_object` (JSON mode) or `none`. Replies that are not valid JSON
-for the schema (one surrounding ```` ```json ```` fence is tolerated) raise
+for the schema (one leading `<think>...</think>` block and one surrounding ```` ```json ```` fence
+are tolerated) raise
 `InvalidModelOutputError`, so the planner re-asks and workers retry as with scripted models.
 HTTP 429, 5xx and connection errors are retried with backoff; any other 4xx (wrong model name,
 bad key) fails at once with `ProviderRequestError`. The API key is never logged.
