@@ -328,13 +328,19 @@ import asyncio
 
 from orchestrator.config import OrchestratorSettings
 from orchestrator.graph import build_graph, run_config
-from orchestrator.providers import build_model
+from orchestrator.providers import OpenAICompatibleModel
 
-settings = OrchestratorSettings()
-graph = build_graph(build_model(settings), settings)  # one model for every role
-objective = "Compare three vector databases and recommend one"
-final = asyncio.run(graph.ainvoke({"objective": objective}, config=run_config(settings)))
-print(final["final_report"])
+
+async def main(objective: str) -> None:
+    settings = OrchestratorSettings()
+    # One model for every role; its calls share one HTTP client, closed when the block ends.
+    async with OpenAICompatibleModel.from_settings(settings) as model:
+        graph = build_graph(model, settings)
+        final = await graph.ainvoke({"objective": objective}, config=run_config(settings))
+    print(final["final_report"])
+
+
+asyncio.run(main("Compare three vector databases and recommend one"))
 ```
 
 Every request puts the JSON schema of the expected output in the system prompt and, by default,

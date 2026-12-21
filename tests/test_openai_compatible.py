@@ -25,7 +25,7 @@ from orchestrator.providers import (
 )
 from orchestrator.providers.openai_compatible import strip_code_fence, strip_reasoning
 from orchestrator.schema import RunOutcome, TaskStatus
-from tests.fake_server import PLAN, FakeServer, completion, reply
+from tests.fake_server import PLAN, ClosingTransport, FakeServer, completion, reply
 
 BASE_URL = "http://llm.test/v1"
 API_KEY = "sk-test-not-a-real-key-123"
@@ -371,6 +371,77 @@ def test_cancellation_interrupts_the_backoff_sleep() -> None:
 
     with pytest.raises(TimeoutError):
         asyncio.run(scenario())
+
+
+# --- one HTTP client per model ----------------------------------------------------------------
+
+
+def shared_model(transport: ClosingTransport) -> OpenAICompatibleModel:
+    return OpenAICompatibleModel(base_url=BASE_URL, model="test-model", transport=transport)
+
+
+def test_calls_share_one_client_until_aclose() -> None:
+    endpoint = Recorder(
+        httpx.Response(200, json={"data": [{"id": "test-model"}]}),
+        reply('{"value": 1}'),
+        reply('{"value": 2}'),
+    )
+    transport = ClosingTransport(endpoint)
+    model = shared_model(transport)
+
+    async def scenario() -> list[int]:
+        await model.list_models()
+        values = [(await model.generate(MESSAGES, Answer)).value for _ in range(2)]
+        assert transport.closes == 0, "no call closes the shared client"
+        await model.aclose()
+        return values
+
+    assert asyncio.run(scenario()) == [1, 2]
+    assert transport.closes == 1
+    check, call = endpoint.requests[0], endpoint.requests[1]
+    assert check.extensions["timeout"]["read"] == 10.0, "the server check keeps its short timeout"
+    assert call.extensions["timeout"]["read"] == 60.0
+
+
+def test_aclose_is_safe_twice_and_before_any_call() -> None:
+    transport = ClosingTransport(Recorder(reply('{"value": 1}')))
+    model = shared_model(transport)
+
+    async def scenario() -> None:
+        await model.aclose()
+        await model.generate(MESSAGES, Answer)
+        await model.aclose()
+        await model.aclose()
+
+    asyncio.run(scenario())
+    assert transport.closes == 1
+
+
+def test_a_closed_model_opens_a_new_client_on_the_next_call() -> None:
+    transport = ClosingTransport(Recorder(reply('{"value": 1}'), reply('{"value": 2}')))
+    model = shared_model(transport)
+
+    async def scenario() -> int:
+        async with model:
+            await model.generate(MESSAGES, Answer)
+        assert transport.closes == 1
+        async with model:
+            return (await model.generate(MESSAGES, Answer)).value
+
+    assert asyncio.run(scenario()) == 2
+    assert transport.closes == 2
+
+
+def test_concurrent_calls_share_the_client() -> None:
+    transport = ClosingTransport(lambda _: reply('{"value": 7}'))
+    model = shared_model(transport)
+
+    async def scenario() -> list[Answer]:
+        async with model:
+            return await asyncio.gather(*(model.generate(MESSAGES, Answer) for _ in range(5)))
+
+    assert asyncio.run(scenario()) == [Answer(value=7)] * 5
+    assert transport.closes == 1
 
 
 # --- API key ---------------------------------------------------------------------------------

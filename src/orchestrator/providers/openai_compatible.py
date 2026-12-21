@@ -14,6 +14,9 @@ One :meth:`OpenAICompatibleModel.generate` call is one logical model call:
   4xx raises :class:`ProviderRequestError` at once.
 - Cancellation is never caught: a worker, judge or synthesizer timeout cancels the request or the
   backoff sleep immediately.
+- All calls of one model share one ``httpx.AsyncClient`` (one connection pool), created on the
+  first call. :meth:`OpenAICompatibleModel.aclose` closes it; the event loop that made the calls
+  must still be running. A later call opens a new client, so a closed model stays usable.
 
 The API key is held as a ``SecretStr``, sent only as an ``Authorization`` header when set, and
 never logged or put in an error message.
@@ -65,7 +68,8 @@ class OpenAICompatibleModel:
     """:class:`~orchestrator.providers.base.StructuredModel` over an OpenAI-compatible HTTP API.
 
     ``transport`` replaces the network (``httpx.MockTransport`` in tests); ``sleep`` replaces
-    ``asyncio.sleep`` between retries.
+    ``asyncio.sleep`` between retries. Close the model with :meth:`aclose` (or ``async with``)
+    before its event loop ends.
     """
 
     def __init__(
@@ -101,6 +105,7 @@ class OpenAICompatibleModel:
         self._response_format: ResponseFormatMode = response_format
         self._transport = transport
         self._sleep = sleep
+        self._client: httpx.AsyncClient | None = None
 
     @classmethod
     def from_settings(
@@ -131,6 +136,26 @@ class OpenAICompatibleModel:
     @property
     def url(self) -> str:
         return self._url
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Close the shared HTTP client and its connections; safe to call more than once."""
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
+
+    def _http(self) -> httpx.AsyncClient:
+        """The shared client, created on first use. Per-request timeouts are passed per call."""
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                transport=self._transport, timeout=self._timeout_seconds
+            )
+        return self._client
 
     def __repr__(self) -> str:
         key = "set" if self._api_key is not None else "none"
@@ -182,11 +207,12 @@ class OpenAICompatibleModel:
             ProviderRequestError: the server refused the credentials (HTTP 401 or 403).
         """
         timeout = min(self._timeout_seconds, CHECK_TIMEOUT_SECONDS)
-        async with httpx.AsyncClient(transport=self._transport, timeout=timeout) as client:
-            try:
-                response = await client.get(self._models_url, headers=self._headers())
-            except httpx.TransportError as error:
-                raise ProviderUnavailableError(1, f"{type(error).__name__}: {error}") from error
+        try:
+            response = await self._http().get(
+                self._models_url, headers=self._headers(), timeout=timeout
+            )
+        except httpx.TransportError as error:
+            raise ProviderUnavailableError(1, f"{type(error).__name__}: {error}") from error
         status_code = response.status_code
         if status_code in (401, 403):
             raise ProviderRequestError(status_code, self._detail(response))
@@ -203,39 +229,37 @@ class OpenAICompatibleModel:
     async def _post(self, body: dict[str, Any]) -> object:
         headers = self._headers()
         attempts = self._max_retries + 1
-        async with httpx.AsyncClient(
-            transport=self._transport, timeout=self._timeout_seconds
-        ) as client:
-            for attempt in range(1, attempts + 1):
-                status_code: int | None = None
-                retry_after: float | None = None
-                try:
-                    response = await client.post(self._url, json=body, headers=headers)
-                except httpx.TransportError as error:
-                    cause = f"{type(error).__name__}: {error}"
-                else:
-                    if response.is_success:
-                        return _decode_json(response)
-                    status_code = response.status_code
-                    if status_code != 429 and status_code < 500:
-                        raise ProviderRequestError(status_code, self._detail(response))
-                    cause = f"HTTP {status_code}"
-                    retry_after = _retry_after_seconds(response)
+        client = self._http()
+        for attempt in range(1, attempts + 1):
+            status_code: int | None = None
+            retry_after: float | None = None
+            try:
+                response = await client.post(self._url, json=body, headers=headers)
+            except httpx.TransportError as error:
+                cause = f"{type(error).__name__}: {error}"
+            else:
+                if response.is_success:
+                    return _decode_json(response)
+                status_code = response.status_code
+                if status_code != 429 and status_code < 500:
+                    raise ProviderRequestError(status_code, self._detail(response))
+                cause = f"HTTP {status_code}"
+                retry_after = _retry_after_seconds(response)
 
-                if attempt == attempts:
-                    raise ProviderUnavailableError(attempts, cause, status_code)
-                delay = self._retry_base_delay_seconds * 2 ** (attempt - 1)
-                if retry_after is not None:
-                    delay = max(delay, retry_after)
-                logger.warning(
-                    "model %s request failed (%s); retry %d/%d in %.2fs",
-                    self._model,
-                    cause,
-                    attempt,
-                    self._max_retries,
-                    delay,
-                )
-                await self._sleep(delay)
+            if attempt == attempts:
+                raise ProviderUnavailableError(attempts, cause, status_code)
+            delay = self._retry_base_delay_seconds * 2 ** (attempt - 1)
+            if retry_after is not None:
+                delay = max(delay, retry_after)
+            logger.warning(
+                "model %s request failed (%s); retry %d/%d in %.2fs",
+                self._model,
+                cause,
+                attempt,
+                self._max_retries,
+                delay,
+            )
+            await self._sleep(delay)
         raise AssertionError("unreachable: the retry loop returns or raises")
 
     def _detail(self, response: httpx.Response) -> str:

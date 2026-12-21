@@ -189,17 +189,21 @@ async def _check_and_run(
     report: Report,
     on_step: OnStep,
 ) -> GraphRun:
-    """Raises :class:`ProviderError` only from the check; during the run, nodes record them."""
-    available = await model.list_models()
-    if available is not None and model.name not in available:
-        # Only a warning: servers accept names they do not list (aliases, Ollama's ":latest").
-        report(
-            logging.WARNING,
-            f"the server does not list model {model.name!r}; "
-            f"it lists: {', '.join(available) or 'none'}",
-        )
-    graph = build_graph(model, settings, tools=default_tools())
-    return await run_objective(graph, objective, settings, on_step=on_step)
+    """Raises :class:`ProviderError` only from the check; during the run, nodes record them.
+
+    The model's HTTP client is closed on every way out: success, a failure, a step limit, Ctrl+C.
+    """
+    async with model:
+        available = await model.list_models()
+        if available is not None and model.name not in available:
+            # Only a warning: servers accept names they do not list (aliases, Ollama's ":latest").
+            report(
+                logging.WARNING,
+                f"the server does not list model {model.name!r}; "
+                f"it lists: {', '.join(available) or 'none'}",
+            )
+        graph = build_graph(model, settings, tools=default_tools())
+        return await run_objective(graph, objective, settings, on_step=on_step)
 
 
 def _finish(

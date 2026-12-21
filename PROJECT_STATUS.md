@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-21 (session 19)
+Last updated: 2026-12-21 (session 20)
 
 ## Objective
 
@@ -66,7 +66,8 @@ src/orchestrator/
     openai_compatible.py  OpenAICompatibleModel: httpx client for /chat/completions (Ollama,
                    OpenAI, vLLM); schema in the system prompt + response_format; bounded
                    backoff retries on 429/5xx/transport errors; typed provider errors;
-                   list_models() as a one-request usability check
+                   list_models() as a one-request usability check; one shared
+                   AsyncClient per model, closed by aclose() / `async with`
     factory.py     build_model(settings) for the openai_compatible provider
   tracing/
     export.py      RunTrace (schema_version 4, mirrors OrchestratorState plus `stopped`), build / dump / write /
@@ -214,6 +215,12 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   `<think>...</think>` block at the very start of a reply before the code fence and the JSON are read
   (local reasoning models send one). An unclosed block, or one after other text, stays invalid output
   and is retried. 7 new test cases; ADR 0005 limitation updated.
+- 2026-12-21 (session 20): one `httpx.AsyncClient` per `OpenAICompatibleModel`, created on the first call
+  and shared by every call (parallel workers included); `aclose()` and `async with` close it, twice is
+  safe, and a closed model opens a new client on its next call. The server check passes its 10-second
+  timeout per request. `run` closes the client on every way out (complete, failed, step limit, Ctrl+C in
+  the check or the run, server down). README example closes the model. 10 new test cases; ADR 0005,
+  decision 1 updated.
 
 ## Remaining tasks
 
@@ -265,13 +272,18 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   synthesizer) are likely too short for a local CPU model.
 - Only one leading, closed `<think>` block is removed; a model that streams reasoning without the tags, or
   puts prose between the block and the JSON, still fails validation and is retried.
-- One httpx client per `generate` call; no connection reuse between calls.
+- The shared HTTP client must be closed before its event loop ends; code that builds a model with
+  `build_model` itself has to call `aclose()` (the `StructuredModel` protocol has no `aclose`).
 - Log lines get their context while they are formatted, so a `QueueHandler` in a host application
   would lose it. Argparse errors stay plain text with `--log-format json`.
 - langsmith (pulled in by langchain-core) emits a DeprecationWarning on Python 3.14; it is
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-21 (session 20): `pytest` 494 passed, `ruff check`, `ruff format --check`, `mypy src` (33
+source files) clean. Docker image not rebuilt locally (Docker Desktop not running); CI builds it on
+push. No live model run.
 
 2026-12-21 (session 19): `pytest` 484 passed, `ruff check`, `ruff format --check`, `mypy src` (33
 source files) clean. Docker image not rebuilt locally (Docker Desktop not running); CI builds it on
@@ -389,12 +401,14 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-2. Reuse one HTTP connection pool for every model call of a run instead of one client per call.
+2. Handle SIGTERM in `run` like Ctrl+C, so `docker stop` on the image keeps the run's state and trace.
 
 ## Exact next step
 
-Reuse one `httpx.AsyncClient` for all calls of an `OpenAICompatibleModel`: create it lazily on the first
-`generate` / `list_models`, close it in an `aclose()` that `run` calls in a `finally` (also on Ctrl+C and
-on a step limit), and keep a model usable after `aclose()` by creating a new client. Cover: two calls
-share one client (count transport opens on the fake server), `aclose()` twice is safe, and the `run`
-command closes the client on success, failure and interrupt.
+Handle SIGTERM in `run` the way Ctrl+C is handled: on POSIX, install a handler with
+`loop.add_signal_handler(signal.SIGTERM, ...)` that cancels the run task, so the run ends with the last
+completed step, its timeline and trace, `stopped: interrupted` and exit code 143 (128 + 15) instead of
+dying without output. Windows has no SIGTERM delivery to asyncio; keep it unchanged there and say so.
+Cover it with the existing subprocess test style (send SIGTERM to `python -m orchestrator run` against
+the scripted HTTP server; skip on Windows, run on CI's Ubuntu), and document `docker stop` with a
+mounted trace folder in the README.

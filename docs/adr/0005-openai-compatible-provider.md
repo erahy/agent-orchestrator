@@ -25,6 +25,16 @@ real request and response code without a network. A new `httpx.AsyncClient` is o
 needs closing, at the cost of no connection reuse between calls, which is negligible next to
 model latency.
 
+(Changed on 2026-12-21: all calls of one model now share one `httpx.AsyncClient`, created on the
+first call, so a run with parallel workers keeps its connections, and its TLS sessions with a
+hosted API, instead of opening one per call. The cost is the one the original choice avoided: the
+client must be closed before its event loop ends. `OpenAICompatibleModel.aclose()` (or
+`async with model`) does that, is safe to call twice, and leaves the model usable, because the
+next call opens a new client. The `run` command closes it on every way out: a complete run, a
+failed one, the step limit, Ctrl+C, and a server that fails the check. Code that builds a model
+with `build_model` for its own `asyncio.run` should close it the same way. Per-call timeouts are
+passed per request, so the server check keeps its 10-second bound on the shared client.)
+
 ### 2. The schema goes in the prompt and in `response_format`
 
 The JSON schema of the requested Pydantic model is appended to the first system message (or sent

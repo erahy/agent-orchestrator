@@ -1,6 +1,7 @@
 """A scripted stand-in for an OpenAI-compatible server. It is not a language model."""
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -72,3 +73,14 @@ class FakeServer:
                 "contributions": [{"task_id": "brief", "used_for": "the final text"}],
             }
         return reply(f"```json\n{json.dumps(content)}\n```")
+
+
+class ClosingTransport(httpx.MockTransport):
+    """MockTransport that counts how often a client closed it (one per closed client)."""
+
+    def __init__(self, handler: Callable[[httpx.Request], Any]) -> None:
+        super().__init__(handler)
+        self.closes = 0
+
+    async def aclose(self) -> None:
+        self.closes += 1

@@ -24,7 +24,7 @@ from orchestrator.cli import (
 )
 from orchestrator.schema import RunOutcome, StopReason, TaskStatus
 from orchestrator.tracing import load_run_trace
-from tests.fake_server import FakeServer, reply
+from tests.fake_server import ClosingTransport, FakeServer, reply
 
 type Handler = Callable[[httpx.Request], httpx.Response]
 type AsyncHandler = Callable[[httpx.Request], Awaitable[httpx.Response]]
@@ -275,6 +275,40 @@ def test_ctrl_c_is_still_reported_when_the_trace_cannot_be_written(tmp_path: Pat
     assert code == EXIT_INTERRUPTED
     assert "the run was interrupted" in err
     assert "could not write the run trace" in err
+
+
+def _failing_worker(request: httpx.Request) -> httpx.Response:
+    if schema_of(request) == "WorkerOutput":
+        return httpx.Response(500)
+    return FakeServer()(request)
+
+
+@pytest.mark.usefixtures("configured")
+@pytest.mark.parametrize(
+    ("handler", "max_steps", "code"),
+    [
+        pytest.param(FakeServer(), None, EXIT_COMPLETE, id="complete"),
+        pytest.param(_failing_worker, None, EXIT_INCOMPLETE, id="failed-workers"),
+        pytest.param(FakeServer(), "4", EXIT_INCOMPLETE, id="step-limit"),
+        pytest.param(interrupt_at("WorkerOutput"), None, EXIT_INTERRUPTED, id="ctrl-c-in-run"),
+        pytest.param(interrupt_at(None), None, EXIT_INTERRUPTED, id="ctrl-c-in-check"),
+        pytest.param(lambda _: httpx.Response(503), None, EXIT_NOT_STARTED, id="server-down"),
+    ],
+)
+def test_every_run_closes_its_http_client_once(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Handler | AsyncHandler,
+    max_steps: str | None,
+    code: int,
+) -> None:
+    if max_steps is not None:
+        monkeypatch.setenv("ORCH_MAX_GRAPH_STEPS", max_steps)
+    transport = ClosingTransport(handler)
+    result = main(
+        ["run", "Write a short brief"], out=io.StringIO(), err=io.StringIO(), transport=transport
+    )
+    assert result == code
+    assert transport.closes == 1
 
 
 @pytest.mark.usefixtures("configured")
