@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-15
-- Amended: 2026-12-20 (section 6: Ctrl+C; section 7: progress)
+- Amended: 2026-12-20 (section 6: Ctrl+C; section 7: progress), 2026-12-22 (section 8: SIGTERM)
 
 ## Context
 
@@ -86,6 +86,25 @@ both already report more. Failure reasons are left to the timeline.
 LangGraph streams the input back before the first step. `run_objective` no longer passes that on as a
 step, so the line numbers match `ORCH_MAX_GRAPH_STEPS`.
 
+### 8. SIGTERM is handled like Ctrl+C, on POSIX (2026-12-22)
+
+`docker stop` and most process managers send SIGTERM, whose default action ends the process with no
+timeline and no trace: the same loss section 6 removed for Ctrl+C. While the run's event loop is
+running, `run` installs a SIGTERM handler with `loop.add_signal_handler` that cancels the run task,
+which is what asyncio itself does for SIGINT. The resulting cancellation leaves the same way as
+Ctrl+C's: the last completed step is printed and traced with `stopped: interrupted`. The message says
+"stopped by SIGTERM" and the exit code is 143 (128 + 15), so a supervisor can tell the two apart. The
+trace does not: both are a run that someone outside stopped, and a new `stopped` value would mean a
+trace schema change for no reader that needs it.
+
+The handler is removed when the loop finishes, so code that calls `main()` from Python gets its own
+SIGTERM handling back. Windows has no SIGTERM delivery to an event loop (`add_signal_handler` raises
+`NotImplementedError` there), so on Windows nothing changes. The same applies to an event loop outside
+the main thread.
+
+The tests that send SIGTERM, in-process and to a real `python -m orchestrator run` subprocess, are
+skipped on Windows, where raising SIGTERM would end pytest, and run in CI on Ubuntu.
+
 ## Consequences
 
 - The command has been run over a real local HTTP connection, but against a scripted server, not a
@@ -93,4 +112,5 @@ step, so the line numbers match `ORCH_MAX_GRAPH_STEPS`.
 - Progress is per step, not per task: while parallel workers run, nothing says which of them are done.
   With stderr redirected, nothing is printed during a run unless `--verbose` is given.
 - After Ctrl+C the results of the step in progress are lost, including those of parallel workers that
-  had already finished. Only SIGINT is handled; SIGTERM (`docker stop`) still loses the state.
+  had already finished. SIGTERM is handled the same way on Linux and macOS only; on Windows it still
+  ends the process without a timeline or trace.

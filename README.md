@@ -170,6 +170,13 @@ With Docker Engine on Linux, add `--add-host host.docker.internal:host-gateway`,
 server listen on an address the container can reach, and make `runs` writable for user id 10001. This
 was checked on Docker Desktop with the scripted test server on the host, not with a real model.
 
+`docker stop` sends SIGTERM. `run` treats it like Ctrl+C: the run is cancelled, the timeline up to the
+last completed step is printed, the trace in the mounted folder is written with `"stopped":
+"interrupted"`, and the exit code is 143. Leave the default 10-second grace period or longer
+(`docker stop -t 30`), since closing the run waits for the model call in progress to be cancelled.
+On Windows outside a container, Python cannot hand SIGTERM to the event loop, so there it still ends
+the process at once.
+
 ## Running a plan
 
 All four models below are `ScriptedModel`s (deterministic replay, not an LLM). Worker and judge
@@ -316,6 +323,7 @@ The `run_id` is also in the run trace.
 | 1 | outcome `partial` or `failed`, the run hit `ORCH_MAX_GRAPH_STEPS` (the timeline up to that point is still printed and traced), or the trace file could not be written |
 | 2 | nothing was run: arguments, settings, or the model server |
 | 130 | interrupted with Ctrl+C; the timeline up to the last completed step is still printed and traced |
+| 143 | stopped by SIGTERM (`docker stop`, `kill`), on Linux and macOS; handled like Ctrl+C otherwise |
 
 A step is completed when all of its parallel workers are, so after Ctrl+C the result of a worker that
 had finished while its neighbour was still running is not kept. Tasks that were in progress are left

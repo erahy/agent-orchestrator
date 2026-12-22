@@ -20,6 +20,7 @@ from orchestrator.cli import (
     EXIT_INCOMPLETE,
     EXIT_INTERRUPTED,
     EXIT_NOT_STARTED,
+    EXIT_TERMINATED,
     main,
 )
 from orchestrator.schema import RunOutcome, StopReason, TaskStatus
@@ -189,9 +190,11 @@ def test_no_progress_lines_among_log_lines(option: list[str]) -> None:
     assert "step 1" not in err
 
 
-def interrupt_at(schema: str | None, *, text: bytes = b"") -> AsyncHandler:
-    """Answers like :class:`FakeServer`, but presses Ctrl+C on the first matching request and
-    leaves that one unanswered."""
+def interrupt_at(
+    schema: str | None, *, text: bytes = b"", signum: signal.Signals = signal.SIGINT
+) -> AsyncHandler:
+    """Answers like :class:`FakeServer`, but sends ``signum`` (Ctrl+C by default) to this process
+    on the first matching request and leaves that one unanswered."""
     server = FakeServer()
     pressed = False
 
@@ -199,11 +202,21 @@ def interrupt_at(schema: str | None, *, text: bytes = b"") -> AsyncHandler:
         nonlocal pressed
         if not pressed and schema_of(request) == schema and text in request.content:
             pressed = True
-            signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signum)
             await asyncio.sleep(60)
         return server(request)
 
     return handler
+
+
+def terminate_at(schema: str | None, *, text: bytes = b"") -> AsyncHandler:
+    return interrupt_at(schema, text=text, signum=signal.SIGTERM)
+
+
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows does not deliver SIGTERM to an event loop; raising it would end pytest",
+)
 
 
 @pytest.mark.usefixtures("configured")
@@ -264,6 +277,47 @@ def test_ctrl_c_during_the_server_check_leaves_no_trace(tmp_path: Path) -> None:
     assert not path.exists()
 
 
+@posix_only
+@pytest.mark.usefixtures("configured")
+def test_sigterm_keeps_the_work_done_so_far(tmp_path: Path) -> None:
+    path = tmp_path / "run.json"
+    handler = terminate_at("WorkerOutput", text=b"Task id: brief")
+    code, out, err = run("Write a short brief", "--trace-out", str(path), handler=handler)
+
+    assert code == EXIT_TERMINATED
+    assert err == (
+        "error: the run was stopped by SIGTERM; it is shown up to its last completed step\n"
+    )
+    assert "facts attempt 1: verdict accept" in out
+    assert "No final report." in out
+    trace = load_run_trace(path)
+    assert trace.stopped is StopReason.INTERRUPTED
+    assert set(trace.results) == {"facts", "risks"}
+    assert trace.task_status["brief"] is TaskStatus.RUNNING
+    assert trace.task_failures == ()
+
+
+@posix_only
+@pytest.mark.usefixtures("configured")
+def test_sigterm_during_the_server_check_leaves_no_trace(tmp_path: Path) -> None:
+    path = tmp_path / "run.json"
+    code, out, err = run(
+        "Write a short brief", "--trace-out", str(path), handler=terminate_at(None)
+    )
+
+    assert (code, out) == (EXIT_TERMINATED, "")
+    assert err == "error: stopped by SIGTERM before the run started\n"
+    assert not path.exists()
+
+
+@posix_only
+@pytest.mark.usefixtures("configured")
+def test_the_sigterm_handler_is_removed_after_the_run() -> None:
+    before = signal.getsignal(signal.SIGTERM)
+    assert run("Write a short brief")[0] == EXIT_COMPLETE
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
 @pytest.mark.usefixtures("configured")
 def test_ctrl_c_is_still_reported_when_the_trace_cannot_be_written(tmp_path: Path) -> None:
     (tmp_path / "file").write_text("", encoding="utf-8")
@@ -292,6 +346,9 @@ def _failing_worker(request: httpx.Request) -> httpx.Response:
         pytest.param(FakeServer(), "4", EXIT_INCOMPLETE, id="step-limit"),
         pytest.param(interrupt_at("WorkerOutput"), None, EXIT_INTERRUPTED, id="ctrl-c-in-run"),
         pytest.param(interrupt_at(None), None, EXIT_INTERRUPTED, id="ctrl-c-in-check"),
+        pytest.param(
+            terminate_at("JudgeOutput"), None, EXIT_TERMINATED, id="sigterm", marks=posix_only
+        ),
         pytest.param(lambda _: httpx.Response(503), None, EXIT_NOT_STARTED, id="server-down"),
     ],
 )
@@ -495,3 +552,84 @@ def test_module_runs_an_objective_over_real_http(http_server: str, tmp_path: Pat
     assert "outcome:  complete" in completed.stdout
     assert "INFO orchestrator.planning.planner: plan accepted on attempt 1" in completed.stderr
     assert "Traceback" not in completed.stderr
+
+
+@pytest.fixture
+def hanging_server() -> Iterator[tuple[str, threading.Event]]:
+    """Like ``http_server``, but the worker call for task ``brief`` never gets an answer.
+
+    Yields the base URL and an event set once that call has arrived, so a test knows the run is
+    in progress before it sends a signal.
+    """
+    fake = FakeServer()
+    arrived, release = threading.Event(), threading.Event()
+
+    class RequestHandler(BaseHTTPRequestHandler):
+        def _answer(self) -> None:
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if b"Task id: brief" in body and b"WorkerOutput" in body:
+                arrived.set()
+                release.wait(timeout=60)
+                return
+            response = fake(
+                httpx.Request(self.command, f"http://llm.test{self.path}", content=body)
+            )
+            self.send_response(response.status_code)
+            self.send_header("Content-Length", str(len(response.content)))
+            self.end_headers()
+            self.wfile.write(response.content)
+
+        do_GET = do_POST = _answer  # noqa: N815
+
+        def log_message(self, format: str, *args: object) -> None:
+            """Keep the test output clean."""
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RequestHandler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1", arrived
+    finally:
+        release.set()
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+@posix_only
+def test_sigterm_to_the_process_prints_and_traces_the_run(
+    hanging_server: tuple[str, threading.Event], tmp_path: Path
+) -> None:
+    """What ``docker stop`` does: SIGTERM to the process, which must still report its work."""
+    url, arrived = hanging_server
+    path = tmp_path / "run.json"
+    env = {
+        **os.environ,
+        "ORCH_MODEL_PROVIDER": "openai_compatible",
+        "ORCH_MODEL_NAME": "test-model",
+        "ORCH_MODEL_BASE_URL": url,
+        "NO_PROXY": "127.0.0.1",
+    }
+    command = ["-m", "orchestrator", "run", "Write a short brief", "--trace-out", str(path)]
+    process = subprocess.Popen(
+        [sys.executable, *command],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=tmp_path,
+        env=env,
+    )
+    try:
+        assert arrived.wait(timeout=60), "the run never reached the brief task"
+        process.send_signal(signal.SIGTERM)
+        out, err = process.communicate(timeout=30)
+    finally:
+        process.kill()
+
+    assert process.returncode == EXIT_TERMINATED, err
+    assert "the run was stopped by SIGTERM" in err
+    assert "Traceback" not in err
+    assert "No final report." in out
+    trace = load_run_trace(path)
+    assert trace.stopped is StopReason.INTERRUPTED
+    assert set(trace.results) == {"facts", "risks"}

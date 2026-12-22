@@ -7,10 +7,12 @@ wrong URL or key is one line on stderr instead of a run full of failed calls.
 
 import argparse
 import asyncio
+import contextlib
 import io
 import logging
+import signal
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Final, TextIO
 
@@ -41,6 +43,49 @@ EXIT_NOT_STARTED: Final = 2
 """Nothing ran: bad arguments or settings, or the model server is not usable."""
 EXIT_INTERRUPTED: Final = 130
 """Ctrl+C, before or during the run. What the run had done by then is printed and traced."""
+EXIT_TERMINATED: Final = 143
+"""SIGTERM (``docker stop``, ``kill``) on POSIX; otherwise handled like Ctrl+C. 128 + 15."""
+
+
+class _TerminatedError(Exception):
+    """The run was cancelled because the process received SIGTERM."""
+
+
+@contextlib.contextmanager
+def _cancel_on_sigterm() -> Iterator[None]:
+    """Turns SIGTERM into a cancellation of the running task, the way asyncio turns Ctrl+C into
+    one, and raises :class:`_TerminatedError` instead of the resulting ``CancelledError``.
+
+    Without it, SIGTERM ends the process at once, with no timeline and no trace. Windows does not
+    deliver SIGTERM to an event loop (``add_signal_handler`` is not implemented there), so there
+    the guard does nothing and the default behaviour stays.
+    """
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    assert task is not None
+    terminated = False
+
+    def terminate() -> None:
+        nonlocal terminated
+        if not terminated:
+            terminated = True
+            task.cancel()
+
+    try:
+        loop.add_signal_handler(signal.SIGTERM, terminate)
+    except (NotImplementedError, RuntimeError, ValueError):
+        # Windows, or an event loop outside the main thread: no handler can be installed.
+        yield
+        return
+    try:
+        yield
+    except asyncio.CancelledError:
+        if not terminated:
+            raise
+        task.uncancel()
+        raise _TerminatedError from None
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
 
 
 class _Progress:
@@ -73,7 +118,7 @@ def _parser() -> argparse.ArgumentParser:
             "Runs OBJECTIVE on the OpenAI-compatible server set by ORCH_MODEL_* and prints the "
             "timeline and final report. Exit codes: 0 every task accepted and synthesized, 1 "
             "partial, failed or stopped run, 2 nothing was run (arguments, settings, server), 130 "
-            "interrupted with Ctrl+C."
+            "interrupted with Ctrl+C, 143 stopped by SIGTERM (for example docker stop)."
         ),
     )
     run.add_argument("objective", help="What the agents should achieve, in plain language.")
@@ -167,19 +212,29 @@ def _run(
         if progress is not None:
             progress(state)
 
+    terminated = False
     try:
         run = asyncio.run(_check_and_run(objective, model, settings, report, keep))
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _TerminatedError) as error:
+        terminated = isinstance(error, _TerminatedError)
         if latest is None:
-            report(logging.ERROR, "interrupted before the run started")
-            return EXIT_INTERRUPTED
+            report(logging.ERROR, f"{_stopped_by(terminated)} before the run started")
+            return _interrupted_exit(terminated)
         run = GraphRun(latest, stopped=StopReason.INTERRUPTED)
     except ProviderError as error:
         return refuse(
             f"the model server at {settings.model_base_url} is not usable: {error}. Start it "
             "(for example Ollama) or check ORCH_MODEL_BASE_URL and ORCH_MODEL_API_KEY."
         )
-    return _finish(run, settings, trace_out, out, report)
+    return _finish(run, settings, trace_out, out, report, terminated=terminated)
+
+
+def _stopped_by(terminated: bool) -> str:
+    return "stopped by SIGTERM" if terminated else "interrupted"
+
+
+def _interrupted_exit(terminated: bool) -> int:
+    return EXIT_TERMINATED if terminated else EXIT_INTERRUPTED
 
 
 async def _check_and_run(
@@ -191,8 +246,20 @@ async def _check_and_run(
 ) -> GraphRun:
     """Raises :class:`ProviderError` only from the check; during the run, nodes record them.
 
-    The model's HTTP client is closed on every way out: success, a failure, a step limit, Ctrl+C.
+    The model's HTTP client is closed on every way out: success, a failure, a step limit, Ctrl+C,
+    SIGTERM.
     """
+    with _cancel_on_sigterm():
+        return await _run_with(objective, model, settings, report, on_step)
+
+
+async def _run_with(
+    objective: str,
+    model: OpenAICompatibleModel,
+    settings: OrchestratorSettings,
+    report: Report,
+    on_step: OnStep,
+) -> GraphRun:
     async with model:
         available = await model.list_models()
         if available is not None and model.name not in available:
@@ -212,12 +279,17 @@ def _finish(
     trace_out: Path | None,
     out: TextIO,
     report: Report,
+    *,
+    terminated: bool = False,
 ) -> int:
     print(render_timeline(run.state), file=out)
     final = run.state.get("final_report")
     complete = final is not None and final.outcome is RunOutcome.COMPLETE
     if run.stopped is StopReason.INTERRUPTED:
-        report(logging.ERROR, "the run was interrupted; it is shown up to its last completed step")
+        report(
+            logging.ERROR,
+            f"the run was {_stopped_by(terminated)}; it is shown up to its last completed step",
+        )
     elif run.stopped is StopReason.STEP_LIMIT:
         report(
             logging.ERROR,
@@ -233,5 +305,5 @@ def _finish(
         else:
             print(f"\nRun trace written to {trace_out}", file=out)
     if run.stopped is StopReason.INTERRUPTED:
-        return EXIT_INTERRUPTED
+        return _interrupted_exit(terminated)
     return EXIT_COMPLETE if complete else EXIT_INCOMPLETE
