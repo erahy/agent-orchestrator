@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-21 (session 20)
+Last updated: 2026-12-22 (session 21)
 
 ## Objective
 
@@ -97,7 +97,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server) |
-| 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, CI on GitHub Actions, Docker image for the demo and `run`; no release) |
+| 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, CI on GitHub Actions, Docker image for the demo and `run`, `docker stop` keeps a run's state on Linux; no release) |
 | – | Worker tools | Done for offline tools (ADR 0010: registry, planner check, bounded tool loop, calculator, date calculator; the calculator is shown in the failure demo); no tool with side effects |
 | – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP and a scripted localhost server, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
@@ -221,6 +221,13 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   timeout per request. `run` closes the client on every way out (complete, failed, step limit, Ctrl+C in
   the check or the run, server down). README example closes the model. 10 new test cases; ADR 0005,
   decision 1 updated.
+- 2026-12-22 (session 21): SIGTERM handled like Ctrl+C in `run` on POSIX (`_cancel_on_sigterm` in
+  `cli.py`: `loop.add_signal_handler` cancels the run task, the cancellation becomes
+  `_TerminatedError`, the handler is removed when the loop ends). The run prints its timeline, writes
+  the trace with `stopped: interrupted` and exits with 143; before the run starts it exits with 143
+  and writes nothing. Unchanged on Windows (no SIGTERM delivery to an event loop). 6 new test cases,
+  5 of them POSIX-only (in-process and a real `python -m orchestrator run` subprocess), so they run
+  only in CI on Ubuntu. README (`docker stop`), ADR 0008, section 8.
 
 ## Remaining tasks
 
@@ -252,7 +259,9 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   ends the run without synthesis (`run_objective` keeps the state, plain `graph.ainvoke` raises).
 - Progress lines in `run` are per graph step, so nothing says which of several parallel workers are done;
   with stderr redirected only `--verbose` shows progress. After Ctrl+C the results of the step in
-  progress are lost, including those of parallel workers that had finished; SIGTERM is not handled.
+  progress are lost, including those of parallel workers that had finished. SIGTERM is handled the same
+  way on Linux and macOS only; on Windows it still ends the process without a timeline or trace. The
+  SIGTERM tests cannot run on the Windows development machine; CI on Ubuntu is their only run.
 - Tools run only when the graph is built with a registry (`run` and the demo pass the
   calculator). ADR 0010 still says the demo runs without a registry (kept as a historical
   record). The demo's tool loop is scripted, so it shows the loop and the timeline, not how a
@@ -280,6 +289,10 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-22 (session 21): `pytest` 494 passed, 5 skipped (the new SIGTERM tests, POSIX-only), `ruff
+check`, `ruff format --check`, `mypy src` (33 source files) clean. Docker image not rebuilt locally
+(Docker Desktop not running); CI builds it on push. No live model run.
 
 2026-12-21 (session 20): `pytest` 494 passed, `ruff check`, `ruff format --check`, `mypy src` (33
 source files) clean. Docker image not rebuilt locally (Docker Desktop not running); CI builds it on
@@ -401,14 +414,17 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-2. Handle SIGTERM in `run` like Ctrl+C, so `docker stop` on the image keeps the run's state and trace.
+2. Re-ask the synthesizer once when it fails, like the planner (see the exact next step).
+3. Re-ask the judge once on a failed review instead of failing open at once.
 
 ## Exact next step
 
-Handle SIGTERM in `run` the way Ctrl+C is handled: on POSIX, install a handler with
-`loop.add_signal_handler(signal.SIGTERM, ...)` that cancels the run task, so the run ends with the last
-completed step, its timeline and trace, `stopped: interrupted` and exit code 143 (128 + 15) instead of
-dying without output. Windows has no SIGTERM delivery to asyncio; keep it unchanged there and say so.
-Cover it with the existing subprocess test style (send SIGTERM to `python -m orchestrator run` against
-the scripted HTTP server; skip on Windows, run on CI's Ubuntu), and document `docker stop` with a
-mounted trace folder in the README.
+Re-ask a failed synthesis, bounded like the planner: add `ORCH_SYNTHESIZER_MAX_ATTEMPTS` (default 2,
+minimum 1) and, in the synthesizer node, retry on a timeout, a provider error or invalid output, with
+each failed attempt recorded as a trace event (attempt number, error kind, message). Only after the last
+attempt does the report keep today's fallback (no summary, outcome `partial`). Cover a failure then
+success, every attempt failing, and the timeline lines for both, and add a synthesis failure to the
+deterministic failure demo only if it does not make the demo's story harder to follow (ADR 0004
+addendum either way). Docker-free and model-free, like the last sessions' work.
+
+(Done on 2026-12-22, the previous exact next step: SIGTERM is handled like Ctrl+C on POSIX.)
