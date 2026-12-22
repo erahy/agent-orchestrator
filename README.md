@@ -90,8 +90,9 @@ run has been verified yet. Everything marked *planned* below is not implemented.
   failure or rejection, blocked tasks, unreviewed results. The report lists every reassignment;
   an abandoned task whose replacement was accepted is not an unresolved issue. A failed
   synthesis call (exception, timeout under `ORCH_SYNTHESIZER_TIMEOUT_SECONDS`, invalid output,
-  or a contribution naming a task that was not accepted) is one more unresolved issue, not a
-  crash. See
+  or a contribution naming a task that was not accepted) is recorded in the trace and asked again,
+  up to `ORCH_SYNTHESIZER_MAX_ATTEMPTS` calls (default 2). If none succeeds, the run ends without a
+  summary and with one more unresolved issue, not a crash. See
   [ADR 0004](docs/adr/0004-synthesizer.md).
 - **Graph** (`orchestrator.graph`):
   `START -> planner -> scheduler -(Send)-> worker -> judge -> scheduler ... -> synthesizer -> END`,

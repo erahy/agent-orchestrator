@@ -262,6 +262,10 @@ def _describe(
                 for task, on in (blocked.items() if isinstance(blocked, dict) else ())
             )
             return "nothing left to dispatch, run finished", details
+        case "synthesis_failed":
+            return f"synthesis attempt {detail['attempt']} FAILED ({detail['kind']})", [
+                f"why: {detail['error_type']}: {detail.get('message', '')}"
+            ]
         case "run_synthesized":
             return (
                 f"final report built: outcome {detail['outcome']}, "

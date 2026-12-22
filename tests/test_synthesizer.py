@@ -11,7 +11,9 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from orchestrator.providers import Delayed, ScriptedModel, ScriptedResponse
+from orchestrator.config import OrchestratorSettings
+from orchestrator.graph import build_graph, run_objective
+from orchestrator.providers import Delayed, Role, ScriptedModel, ScriptedResponse
 from orchestrator.schema import (
     Contribution,
     FailureKind,
@@ -30,6 +32,7 @@ from orchestrator.schema import (
 from orchestrator.state import OrchestratorState
 from orchestrator.synthesis import SynthesizerNode, accepted_results, synthesize, task_issues
 from orchestrator.synthesis.synthesizer import SynthesizerUpdate
+from orchestrator.timeline import render_timeline
 from tests.factories import make_plan, make_task
 
 S = TaskStatus
@@ -108,10 +111,15 @@ def summary_output(*task_ids: str, limitations: tuple[str, ...] = ()) -> dict[st
 
 
 def run(
-    state: OrchestratorState, *responses: ScriptedResponse, timeout: float = 1.0
+    state: OrchestratorState,
+    *responses: ScriptedResponse,
+    timeout: float = 1.0,
+    max_attempts: int = 1,
 ) -> tuple[SynthesizerUpdate, ScriptedModel]:
     model = ScriptedModel(responses, name="synthesizer")
-    update = asyncio.run(synthesize(state, model=model, timeout_seconds=timeout))
+    update = asyncio.run(
+        synthesize(state, model=model, max_attempts=max_attempts, timeout_seconds=timeout)
+    )
     return update, model
 
 
@@ -265,14 +273,15 @@ def test_slow_synthesis_times_out() -> None:
     [issue] = update["final_report"].unresolved
     assert (issue.kind, issue.detail) == (
         IssueKind.SYNTHESIS_FAILED,
-        "timeout: no synthesis within 0.1s",
+        "no usable synthesis after 1 attempt(s); last: "
+        "timeout: TimeoutError: no synthesis within 0.1s",
     )
 
 
 def test_provider_raised_timeout_error_is_an_exception_not_a_timeout() -> None:
     update, _ = run(all_accepted_state(), TimeoutError("upstream gateway"))
     [issue] = update["final_report"].unresolved
-    assert issue.detail == "exception: TimeoutError: upstream gateway"
+    assert issue.detail.endswith("last: exception: TimeoutError: upstream gateway")
 
 
 def test_accepted_results_require_an_accept_verdict_on_the_latest_attempt() -> None:
@@ -294,4 +303,98 @@ def test_duplicate_contributions_are_rejected() -> None:
 
 def test_node_rejects_non_positive_timeout() -> None:
     with pytest.raises(ValueError, match="positive"):
-        SynthesizerNode(ScriptedModel([]), timeout_seconds=0)
+        SynthesizerNode(ScriptedModel([]), max_attempts=1, timeout_seconds=0)
+
+
+def test_node_rejects_a_budget_without_attempts() -> None:
+    with pytest.raises(ValueError, match="at least 1"):
+        SynthesizerNode(ScriptedModel([]), max_attempts=0, timeout_seconds=1)
+
+
+def test_a_failed_attempt_is_retried_and_leaves_no_issue() -> None:
+    update, model = run(
+        all_accepted_state(),
+        RuntimeError("provider down"),
+        summary_output("a", "b"),
+        max_attempts=2,
+    )
+
+    report = update["final_report"]
+    assert report.outcome is RunOutcome.COMPLETE
+    assert report.summary == "the combined answer"
+    failed, synthesized = update["trace"]
+    assert failed.event == "synthesis_failed"
+    assert failed.detail == {
+        "attempt": 1,
+        "kind": "exception",
+        "error_type": "RuntimeError",
+        "message": "provider down",
+    }
+    assert synthesized.event == "run_synthesized"
+    first, second = model.calls
+    assert second.messages == first.messages, "there is no output to correct after an exception"
+
+
+def test_unusable_output_is_sent_back_with_the_reasons() -> None:
+    _, model = run(all_accepted_state(), summary_output("zzz"), summary_output("a"), max_attempts=2)
+
+    first, second = model.calls
+    assert second.messages[: len(first.messages)] == first.messages
+    rejected, request = second.messages[len(first.messages) :]
+    assert rejected.role is Role.ASSISTANT
+    assert '"task_id":"zzz"' in rejected.content
+    assert request.role is Role.USER
+    assert "contributions name tasks that were not accepted: zzz" in request.content
+
+
+def test_attempts_are_bounded_and_the_last_failure_is_reported() -> None:
+    update, model = run(
+        mixed_state(),
+        Delayed(5.0, summary_output("a")),
+        "not json",
+        summary_output("a"),
+        timeout=0.1,
+        max_attempts=2,
+    )
+
+    report = update["final_report"]
+    assert len(model.calls) == 2
+    assert report.outcome is RunOutcome.PARTIAL
+    assert report.summary is None
+    assert [e.detail["kind"] for e in update["trace"][:-1]] == ["timeout", "invalid_output"]
+    assert [kind for kind, _ in issue_kinds(update)].count(IssueKind.SYNTHESIS_FAILED) == 1
+    assert report.unresolved[-1].detail.startswith(
+        "no usable synthesis after 2 attempt(s); last: invalid_output: InvalidModelOutputError: "
+    )
+
+
+def test_timeline_shows_each_failed_attempt() -> None:
+    state = all_accepted_state()
+    recovered, _ = run(state, RuntimeError("down"), summary_output("a"), max_attempts=2)
+    text = render_timeline({**state, **recovered})
+    assert "synthesis attempt 1 FAILED (exception)" in text
+    assert "why: RuntimeError: down" in text
+    assert "final report built: outcome complete" in text
+
+    failed, _ = run(state, RuntimeError("down"), RuntimeError("still down"), max_attempts=2)
+    text = render_timeline({**state, **failed})
+    assert "synthesis attempt 2 FAILED (exception)" in text
+    assert "why: RuntimeError: still down" in text
+    assert "final report built: outcome partial" in text
+
+
+def test_graph_uses_the_attempts_from_the_settings() -> None:
+    plan = make_plan([make_task("a")])
+    synthesizer = ScriptedModel([RuntimeError("down"), summary_output("a")])
+    settings = OrchestratorSettings(_env_file=None, synthesizer_max_attempts=1)
+    graph = build_graph(
+        ScriptedModel([plan.model_dump()]),
+        settings,
+        worker_model=ScriptedModel([{"summary": "done", "data": {}}]),
+        judge_model=ScriptedModel([{"decision": "accept", "reasons": []}]),
+        synthesizer_model=synthesizer,
+    )
+    state = asyncio.run(run_objective(graph, plan.objective, settings)).state
+
+    assert state["final_report"].outcome is RunOutcome.PARTIAL
+    assert synthesizer.remaining == 1

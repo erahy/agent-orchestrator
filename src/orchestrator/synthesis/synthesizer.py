@@ -16,23 +16,28 @@ tasks into:
 The model returns a :class:`SynthesisOutput` (summary, how each accepted result was used, its own
 limitations). The orchestrator then builds the :class:`FinalReport` and appends the unresolved
 issues above itself, so a model that leaves them out cannot hide them. When there is no plan or
-no accepted result, the model is not called. When the call fails (exception, timeout, invalid
-output, or a contribution naming a task that was not accepted), the report has no summary and
-the failure is one more unresolved issue; the node never raises for model errors.
+no accepted result, the model is not called. A failed call (exception, timeout, invalid output, or
+a contribution naming a task that was not accepted) is recorded as a ``synthesis_failed`` trace
+event and the model is asked again, up to ``max_attempts`` calls in total; unusable output is sent
+back with the reasons. If no attempt succeeds, the report has no summary and the failure is one
+more unresolved issue; the node never raises for model errors.
 """
 
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TypedDict
 
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 
 from orchestrator.observability import log_context
 from orchestrator.planning.dependencies import blocked_tasks
 from orchestrator.planning.reassignment import abandon_reason, reassigned_to
 from orchestrator.providers.base import InvalidModelOutputError, Message, Role, StructuredModel
 from orchestrator.schema import (
+    FailureKind,
     FinalReport,
     IssueKind,
     Plan,
@@ -66,6 +71,22 @@ logger = logging.getLogger(__name__)
 class SynthesizerUpdate(TypedDict):
     final_report: FinalReport
     trace: list[TraceEvent]
+
+
+@dataclass(frozen=True)
+class _FailedAttempt:
+    attempt: int
+    kind: FailureKind
+    error_type: str
+    message: str
+
+    def trace_detail(self) -> dict[str, JsonValue]:
+        return {
+            "attempt": self.attempt,
+            "kind": self.kind.value,
+            "error_type": self.error_type,
+            "message": self.message,
+        }
 
 
 def accepted_results(state: OrchestratorState) -> list[WorkerResult]:
@@ -174,8 +195,14 @@ def synthesizer_messages(
 
 
 async def synthesize(
-    state: OrchestratorState, *, model: StructuredModel, timeout_seconds: float
+    state: OrchestratorState,
+    *,
+    model: StructuredModel,
+    max_attempts: int,
+    timeout_seconds: float,
 ) -> SynthesizerUpdate:
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
     if timeout_seconds <= 0:
         raise ValueError(f"timeout_seconds must be positive, got {timeout_seconds}")
     plan = state.get("plan")
@@ -194,36 +221,21 @@ async def synthesize(
         )
         return _update(report, model_called=False)
 
-    output: SynthesisOutput | None = None
-    deadline = asyncio.timeout(timeout_seconds)
-    try:
-        async with deadline:
-            output = await model.generate(
-                synthesizer_messages(plan, accepted, issues), SynthesisOutput
-            )
-        unknown = [c.task_id for c in output.contributions if c.task_id not in accepted_ids]
-        if unknown:
-            raise InvalidModelOutputError(
-                "SynthesisOutput",
-                output.model_dump_json(),
-                [f"contributions name tasks that were not accepted: {', '.join(unknown)}"],
-            )
-    except TimeoutError as error:
-        message = (
-            f"timeout: no synthesis within {timeout_seconds:g}s"
-            if deadline.expired()
-            else f"exception: TimeoutError: {error}"
-        )
-        output, issues = None, [*issues, _synthesis_failure(message)]
-    except (InvalidModelOutputError, ValidationError) as error:
-        output = None
-        issues = [*issues, _synthesis_failure(f"invalid_output: {type(error).__name__}: {error}")]
-    except Exception as error:
-        output = None
-        issues = [*issues, _synthesis_failure(f"exception: {type(error).__name__}: {error}")]
+    output, failures = await _request_synthesis(
+        synthesizer_messages(plan, accepted, issues),
+        accepted_ids,
+        model=model,
+        max_attempts=max_attempts,
+        timeout_seconds=timeout_seconds,
+    )
+    trace = [
+        TraceEvent(node=NODE_NAME, event="synthesis_failed", detail=failure.trace_detail())
+        for failure in failures
+    ]
 
     if output is None:
-        logger.warning("synthesis failed: %s", issues[-1].detail)
+        issues = [*issues, _synthesis_issue(failures)]
+        logger.error("synthesis failed after %d attempt(s)", len(failures))
         report = FinalReport(
             objective=plan.objective,
             outcome=RunOutcome.PARTIAL,
@@ -231,7 +243,7 @@ async def synthesize(
             unresolved=tuple(issues),
             reassignments=reassignments,
         )
-        return _update(report, model_called=True)
+        return _update(report, model_called=True, trace=trace)
 
     noted = [
         UnresolvedIssue(kind=IssueKind.MODEL_NOTED, detail=text) for text in output.limitations
@@ -246,28 +258,109 @@ async def synthesize(
         unresolved=all_issues,
         reassignments=reassignments,
     )
-    return _update(report, model_called=True)
+    return _update(report, model_called=True, trace=trace)
+
+
+async def _request_synthesis(
+    messages: list[Message],
+    accepted_ids: Sequence[str],
+    *,
+    model: StructuredModel,
+    max_attempts: int,
+    timeout_seconds: float,
+) -> tuple[SynthesisOutput | None, list[_FailedAttempt]]:
+    """The first usable output, if any, and the attempts that failed before it."""
+    failures: list[_FailedAttempt] = []
+    for attempt in range(1, max_attempts + 1):
+        feedback: list[Message] = []
+        deadline = asyncio.timeout(timeout_seconds)
+        try:
+            async with deadline:
+                output = await model.generate(messages, SynthesisOutput)
+            _check_contributions(output, accepted_ids)
+            return output, failures
+        except InvalidModelOutputError as error:
+            kind, message = FailureKind.INVALID_OUTPUT, str(error)
+            error_type = type(error).__name__
+            feedback = _rejection_feedback(error)
+        except Exception as error:
+            # A TimeoutError raised by the provider itself is an exception, not our deadline.
+            expired = isinstance(error, TimeoutError) and deadline.expired()
+            kind = FailureKind.TIMEOUT if expired else FailureKind.EXCEPTION
+            message = f"no synthesis within {timeout_seconds:g}s" if expired else str(error)
+            error_type = type(error).__name__
+        failures.append(_FailedAttempt(attempt, kind, error_type, message))
+        logger.warning(
+            "synthesis attempt %d/%d failed (%s, %s): %s",
+            attempt,
+            max_attempts,
+            kind,
+            error_type,
+            message,
+        )
+        messages = [*messages, *feedback]
+    return None, failures
+
+
+def _check_contributions(output: SynthesisOutput, accepted_ids: Sequence[str]) -> None:
+    unknown = [c.task_id for c in output.contributions if c.task_id not in accepted_ids]
+    if unknown:
+        raise InvalidModelOutputError(
+            "SynthesisOutput",
+            output.model_dump_json(),
+            [f"contributions name tasks that were not accepted: {', '.join(unknown)}"],
+        )
+
+
+def _rejection_feedback(error: InvalidModelOutputError) -> list[Message]:
+    problems = "\n".join(f"- {detail}" for detail in error.errors) or f"- {error}"
+    return [
+        Message(role=Role.ASSISTANT, content=error.raw_output),
+        Message(
+            role=Role.USER,
+            content=f"That answer was rejected:\n{problems}\nReturn a corrected answer.",
+        ),
+    ]
 
 
 class SynthesizerNode:
     """LangGraph node: builds the run's :class:`FinalReport` once the scheduler is done."""
 
-    def __init__(self, model: StructuredModel, *, timeout_seconds: float) -> None:
+    def __init__(
+        self, model: StructuredModel, *, max_attempts: int, timeout_seconds: float
+    ) -> None:
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
         if timeout_seconds <= 0:
             raise ValueError(f"timeout_seconds must be positive, got {timeout_seconds}")
         self.model = model
+        self.max_attempts = max_attempts
         self.timeout_seconds = timeout_seconds
 
     async def __call__(self, state: OrchestratorState) -> SynthesizerUpdate:
         with log_context(node=NODE_NAME):
-            return await synthesize(state, model=self.model, timeout_seconds=self.timeout_seconds)
+            return await synthesize(
+                state,
+                model=self.model,
+                max_attempts=self.max_attempts,
+                timeout_seconds=self.timeout_seconds,
+            )
 
 
-def _synthesis_failure(detail: str) -> UnresolvedIssue:
-    return UnresolvedIssue(kind=IssueKind.SYNTHESIS_FAILED, detail=detail)
+def _synthesis_issue(failures: Sequence[_FailedAttempt]) -> UnresolvedIssue:
+    last = failures[-1]
+    return UnresolvedIssue(
+        kind=IssueKind.SYNTHESIS_FAILED,
+        detail=(
+            f"no usable synthesis after {len(failures)} attempt(s); last: "
+            f"{last.kind.value}: {last.error_type}: {last.message}"
+        ),
+    )
 
 
-def _update(report: FinalReport, *, model_called: bool) -> SynthesizerUpdate:
+def _update(
+    report: FinalReport, *, model_called: bool, trace: Sequence[TraceEvent] = ()
+) -> SynthesizerUpdate:
     detail: dict[str, JsonValue] = {
         "outcome": report.outcome.value,
         "model_called": model_called,
@@ -287,5 +380,5 @@ def _update(report: FinalReport, *, model_called: bool) -> SynthesizerUpdate:
     )
     return SynthesizerUpdate(
         final_report=report,
-        trace=[TraceEvent(node=NODE_NAME, event="run_synthesized", detail=detail)],
+        trace=[*trace, TraceEvent(node=NODE_NAME, event="run_synthesized", detail=detail)],
     )

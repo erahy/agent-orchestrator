@@ -123,6 +123,7 @@ def build_graph(
         SYNTHESIZER_NODE,
         SynthesizerNode(
             planner_model if synthesizer_model is None else synthesizer_model,
+            max_attempts=settings.synthesizer_max_attempts,
             timeout_seconds=settings.synthesizer_timeout_seconds,
         ),
     )

@@ -53,7 +53,7 @@ scheduler pass.
 | `worker` | One attempt of one task under `ORCH_WORKER_TIMEOUT_SECONDS`. An exception, a timeout or invalid output becomes a `TaskFailure`; it never raises. | `workers/worker.py` |
 | `judge` | Reviews every new result of the worker step concurrently and records `accept`, `revise` or `retry`. It does not change task statuses. | `judge/judge.py` |
 | `reassign` | Asks the planner's model for one replacement task per abandoned task that awaits one, inserts it into the plan and re-points the dependants. | `planning/reassignment.py` |
-| `synthesizer` | Combines the accepted results into the `FinalReport` and lists what is unresolved. Runs once. | `synthesis/synthesizer.py` |
+| `synthesizer` | Combines the accepted results into the `FinalReport` and lists what is unresolved. A failed call is asked again up to `ORCH_SYNTHESIZER_MAX_ATTEMPTS`. Runs once. | `synthesis/synthesizer.py` |
 
 ## Edges
 

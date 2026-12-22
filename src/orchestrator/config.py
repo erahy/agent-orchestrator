@@ -53,7 +53,13 @@ class OrchestratorSettings(BaseSettings):
         default=60.0,
         gt=0,
         le=3600,
-        description="Wall-clock budget for the final synthesis call.",
+        description="Wall-clock budget for one synthesis attempt.",
+    )
+    synthesizer_max_attempts: int = Field(
+        default=2,
+        ge=1,
+        le=5,
+        description="Synthesizer model calls per run, including re-asks after a failed synthesis.",
     )
     planner_timeout_seconds: float = Field(
         default=60.0,

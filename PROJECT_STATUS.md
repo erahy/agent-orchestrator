@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-22 (session 21)
+Last updated: 2026-12-22 (session 22)
 
 ## Objective
 
@@ -92,7 +92,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 6 | Structured outputs | Done (planner Plan, worker WorkerOutput, judge JudgeOutput; ids stamped by the orchestrator) |
 | 7 | Judge node | Done (concurrent reviews, per-review timeout, review failures kept as data) |
 | 8 | Conditional graph routing | Done (accept / revise / retry / abandon in the scheduler; scheduler -> synthesizer when nothing is ready) |
-| 9 | Retry and recovery mechanisms | Done (planner re-ask; bounded task retries for failures and rejections; planner reassignment of abandoned tasks bounded per lineage, ADR 0006) |
+| 9 | Retry and recovery mechanisms | Done (planner and synthesizer re-ask; bounded task retries for failures and rejections; planner reassignment of abandoned tasks bounded per lineage, ADR 0006) |
 | 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon -> reassign -> recovered dependant, refused tool call -> calculator call) |
 | 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
@@ -229,6 +229,13 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   5 of them POSIX-only (in-process and a real `python -m orchestrator run` subprocess), so they run
   only in CI on Ubuntu. README (`docker stop`), ADR 0008, section 8.
 
+- 2026-12-22 (session 22): a failed synthesis is asked again, up to `ORCH_SYNTHESIZER_MAX_ATTEMPTS`
+  calls (default 2, 1-5), each under its own timeout. Unusable output goes back with the reasons; after
+  an exception or a timeout the same request is repeated. Every failed attempt is a `synthesis_failed`
+  trace event with a timeline line; a recovered one is not an unresolved issue. After the last attempt
+  the old fallback applies (no summary, outcome `partial`). 8 new test cases; ADR 0004 addendum. Not in
+  the failure demo, whose story is about workers.
+
 ## Remaining tasks
 
 - A live run against Ollama (or any OpenAI-compatible server) once one is available here.
@@ -249,7 +256,8 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   `reassignment_failed`). Each reassignment costs 2 extra graph steps. ADRs 0002/0003 still describe abandonment as final (kept as historical records).
 - A failed review fails open (result kept, flagged `unreviewed`); the judge is not re-asked.
   Unreviewed results are not used by the synthesizer; they are listed as unresolved.
-- A failed synthesis is not re-asked; the report then has no summary (outcome `partial`).
+- When every synthesis attempt fails, the report has no summary (outcome `partial`). Synthesis can take
+  `ORCH_SYNTHESIZER_TIMEOUT_SECONDS` x `ORCH_SYNTHESIZER_MAX_ATTEMPTS`.
 - The synthesizer does not resolve conflicts between results; the model can only report them
   as limitations.
 - Blocked tasks stay `pending` in `task_status`; they are reported only in the `run_finished`
@@ -289,6 +297,10 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-22 (session 22): `pytest` 502 passed, 5 skipped (SIGTERM tests, POSIX-only), `ruff check`, `ruff
+format --check`, `mypy src` (33 source files) clean; `python -m orchestrator.demo` ends `complete`.
+Docker image not rebuilt locally (Docker Desktop not running); CI builds it on push. No live model run.
 
 2026-12-22 (session 21): `pytest` 494 passed, 5 skipped (the new SIGTERM tests, POSIX-only), `ruff
 check`, `ruff format --check`, `mypy src` (33 source files) clean. Docker image not rebuilt locally
@@ -414,17 +426,16 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-2. Re-ask the synthesizer once when it fails, like the planner (see the exact next step).
-3. Re-ask the judge once on a failed review instead of failing open at once.
+2. Re-ask the judge once on a failed review instead of failing open at once (see the exact next step).
 
 ## Exact next step
 
-Re-ask a failed synthesis, bounded like the planner: add `ORCH_SYNTHESIZER_MAX_ATTEMPTS` (default 2,
-minimum 1) and, in the synthesizer node, retry on a timeout, a provider error or invalid output, with
-each failed attempt recorded as a trace event (attempt number, error kind, message). Only after the last
-attempt does the report keep today's fallback (no summary, outcome `partial`). Cover a failure then
-success, every attempt failing, and the timeline lines for both, and add a synthesis failure to the
-deterministic failure demo only if it does not make the demo's story harder to follow (ADR 0004
-addendum either way). Docker-free and model-free, like the last sessions' work.
+Re-ask a failed review, bounded like the planner and the synthesizer: add `ORCH_JUDGE_MAX_ATTEMPTS`
+(default 2, minimum 1). On a timeout, a provider error or invalid output the judge asks again inside
+the same node execution; only after the last attempt is the result kept as `unreviewed` (ADR 0003's
+fail-open rule stays). Record each failed attempt so that `ReviewFailure`'s `attempt` keeps meaning the
+worker attempt, not the review attempt. Cover a failure then success, every attempt failing, reviews
+retried in parallel without waiting for each other, and the timeline lines; ADR 0003 addendum.
+Docker-free and model-free, like the last sessions' work.
 
-(Done on 2026-12-22, the previous exact next step: SIGTERM is handled like Ctrl+C on POSIX.)
+(Done on 2026-12-22, the previous exact next step: a failed synthesis is asked again.)

@@ -56,3 +56,20 @@ same bounded style as the planner's if real providers need it.
   they are ever broken.
 - The synthesizer does not resolve conflicts between results itself; it can only report them as
   limitations.
+
+## Addendum (2026-12-22): a failed synthesis is asked again
+
+Decision 5 ended the run on the first failure. The synthesizer is the last model call of a run, so one
+dropped connection or malformed reply cost the user the combined answer after all the work was done.
+
+- The synthesizer now makes up to `ORCH_SYNTHESIZER_MAX_ATTEMPTS` calls (default 2, 1 restores the old
+  behaviour), each with its own `ORCH_SYNTHESIZER_TIMEOUT_SECONDS`. All attempts happen inside the
+  one node execution, so they cost no graph steps.
+- Output that does not validate, or that names a task that was not accepted, is sent back with the
+  reasons, as the planner does. After an exception or a timeout there is nothing to correct and the
+  same request is repeated.
+- Every failed attempt is a `synthesis_failed` trace event (attempt, kind, error type, message), also
+  when a later attempt succeeds. A recovered failure is not an unresolved issue: the answer is whole.
+  After the last attempt the fallback of decision 5 applies unchanged.
+- The failure demo does not include a synthesis failure. Its story is about worker failures, and a
+  failure at the end would add a second one; the timeline lines are covered by tests instead.
