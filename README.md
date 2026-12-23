@@ -60,11 +60,12 @@ run has been verified yet. Everything marked *planned* below is not implemented.
   timeline. Without a registry, tool names stay plain text in the prompt. The failure demo runs
   with `default_tools()`. See [ADR 0010](docs/adr/0010-worker-tools.md).
 - **Judge** (`orchestrator.judge`): runs once after every worker superstep and reviews each new
-  result concurrently, each review under `ORCH_JUDGE_TIMEOUT_SECONDS`. The model returns a
+  result concurrently, each call under `ORCH_JUDGE_TIMEOUT_SECONDS`. The model returns a
   `JudgeOutput` (`accept`, `revise` with reasons, or `retry` with reasons); the orchestrator
-  stamps the task id and attempt onto it as a `JudgeVerdict`. If the review itself fails, the
-  result is kept, recorded as a `ReviewFailure` and reported as unreviewed; it does not cost
-  the worker a retry.
+  stamps the task id and attempt onto it as a `JudgeVerdict`. If the review itself fails, the judge
+  is asked again, up to `ORCH_JUDGE_MAX_ATTEMPTS` calls per result (default 2). If none gives a
+  verdict, the result is kept, recorded as a `ReviewFailure` and reported as unreviewed. A failed
+  review never costs the worker a retry.
 - **Retry policy** (in the scheduler): a failed attempt and a rejected result are handled the
   same way. The task becomes `retrying` while it has used fewer than
   `ORCH_MAX_TASK_RETRIES + 1` attempts, otherwise `abandoned`; dependents never start on a

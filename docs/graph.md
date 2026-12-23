@@ -51,7 +51,7 @@ scheduler pass.
 | `planner` | Asks the model for a `Plan`, validates schema and dependency graph, re-asks up to `ORCH_PLANNER_MAX_ATTEMPTS`. Runs once. | `planning/planner.py` |
 | `scheduler` | The only place that decides what happens next. Applies the retry budget to failed attempts and rejected results (`retrying` or `abandoned`), checks the reassignment budget, marks every ready task `running`. Calls no model. | `workers/scheduler.py` |
 | `worker` | One attempt of one task under `ORCH_WORKER_TIMEOUT_SECONDS`. An exception, a timeout or invalid output becomes a `TaskFailure`; it never raises. | `workers/worker.py` |
-| `judge` | Reviews every new result of the worker step concurrently and records `accept`, `revise` or `retry`. It does not change task statuses. | `judge/judge.py` |
+| `judge` | Reviews every new result of the worker step concurrently and records `accept`, `revise` or `retry`. A failed call is asked again up to `ORCH_JUDGE_MAX_ATTEMPTS`. It does not change task statuses. | `judge/judge.py` |
 | `reassign` | Asks the planner's model for one replacement task per abandoned task that awaits one, inserts it into the plan and re-points the dependants. | `planning/reassignment.py` |
 | `synthesizer` | Combines the accepted results into the `FinalReport` and lists what is unresolved. A failed call is asked again up to `ORCH_SYNTHESIZER_MAX_ATTEMPTS`. Runs once. | `synthesis/synthesizer.py` |
 

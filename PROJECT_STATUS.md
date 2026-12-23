@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-22 (session 22)
+Last updated: 2026-12-23 (session 23)
 
 ## Objective
 
@@ -90,7 +90,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 4 | Task dependency management | Done |
 | 5 | Parallel worker execution | Done (Send fan-out, scoped context, per-attempt timeout) |
 | 6 | Structured outputs | Done (planner Plan, worker WorkerOutput, judge JudgeOutput; ids stamped by the orchestrator) |
-| 7 | Judge node | Done (concurrent reviews, per-review timeout, review failures kept as data) |
+| 7 | Judge node | Done (concurrent reviews, per-call timeout, bounded re-asks, review failures kept as data) |
 | 8 | Conditional graph routing | Done (accept / revise / retry / abandon in the scheduler; scheduler -> synthesizer when nothing is ready) |
 | 9 | Retry and recovery mechanisms | Done (planner and synthesizer re-ask; bounded task retries for failures and rejections; planner reassignment of abandoned tasks bounded per lineage, ADR 0006) |
 | 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon -> reassign -> recovered dependant, refused tool call -> calculator call) |
@@ -241,6 +241,13 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
 - A live run against Ollama (or any OpenAI-compatible server) once one is available here.
 - More tools (side-effect tools need an idempotency rule first), more end-to-end tests.
 
+- 2026-12-23 (session 23): a failed review is asked again, up to `ORCH_JUDGE_MAX_ATTEMPTS` calls per
+  result (default 2, 1-5), each under its own timeout, without delaying the other reviews. An invalid
+  verdict goes back with the reasons; after an exception or a timeout the same request is repeated. Each
+  failed call is a trace event with a `review_attempt` number (`review_attempt_failed`, or
+  `review_failed` for the last) and a timeline line. Only a review whose attempts all fail leaves a
+  `ReviewFailure` and an unreviewed result. 8 new test cases; ADR 0003 addendum.
+
 ## Known bugs and limitations
 
 - Run trace: events are exported in state order (parallel workers' events are grouped per worker,
@@ -254,7 +261,8 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
 
 - An unusable or late replacement from the planner is not re-asked (recorded as
   `reassignment_failed`). Each reassignment costs 2 extra graph steps. ADRs 0002/0003 still describe abandonment as final (kept as historical records).
-- A failed review fails open (result kept, flagged `unreviewed`); the judge is not re-asked.
+- When every review attempt fails, the review fails open (result kept, flagged `unreviewed`). The judge
+  step can take `ORCH_JUDGE_TIMEOUT_SECONDS` x `ORCH_JUDGE_MAX_ATTEMPTS`.
   Unreviewed results are not used by the synthesizer; they are listed as unresolved.
 - When every synthesis attempt fails, the report has no summary (outcome `partial`). Synthesis can take
   `ORCH_SYNTHESIZER_TIMEOUT_SECONDS` x `ORCH_SYNTHESIZER_MAX_ATTEMPTS`.
@@ -297,6 +305,10 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-23 (session 23): `pytest` 510 passed, 5 skipped (SIGTERM tests, POSIX-only), `ruff check`, `ruff
+format --check`, `mypy src` (33 source files) clean; `python -m orchestrator.demo` ends `complete`.
+Docker image not rebuilt locally (Docker Desktop not running); CI builds it on push. No live model run.
 
 2026-12-22 (session 22): `pytest` 502 passed, 5 skipped (SIGTERM tests, POSIX-only), `ruff check`, `ruff
 format --check`, `mypy src` (33 source files) clean; `python -m orchestrator.demo` ends `complete`.
@@ -426,16 +438,16 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-2. Re-ask the judge once on a failed review instead of failing open at once (see the exact next step).
+2. Re-ask an unusable or late replacement in `reassign` (see the exact next step).
 
 ## Exact next step
 
-Re-ask a failed review, bounded like the planner and the synthesizer: add `ORCH_JUDGE_MAX_ATTEMPTS`
-(default 2, minimum 1). On a timeout, a provider error or invalid output the judge asks again inside
-the same node execution; only after the last attempt is the result kept as `unreviewed` (ADR 0003's
-fail-open rule stays). Record each failed attempt so that `ReviewFailure`'s `attempt` keeps meaning the
-worker attempt, not the review attempt. Cover a failure then success, every attempt failing, reviews
-retried in parallel without waiting for each other, and the timeline lines; ADR 0003 addendum.
-Docker-free and model-free, like the last sessions' work.
+Re-ask an unusable replacement in the `reassign` node, the last model call without a second try. A
+timeout, a provider error or a replacement that fails validation is asked again inside the same node
+execution, up to `ORCH_PLANNER_MAX_ATTEMPTS` calls (the same model and role as the plan, so no new
+setting), with the reasons sent back for unusable output. `ORCH_MAX_REASSIGNMENTS` keeps counting
+replacements, not calls. Record each failed attempt in the trace and the timeline; `reassignment_failed`
+stays the event of the last one. Cover a failure then success, every attempt failing, and that the
+recovered replacement is dispatched; ADR 0006 addendum. Docker-free and model-free.
 
-(Done on 2026-12-22, the previous exact next step: a failed synthesis is asked again.)
+(Done on 2026-12-23, the previous exact next step: a failed review is asked again.)

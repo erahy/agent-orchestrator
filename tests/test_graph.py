@@ -320,13 +320,14 @@ def test_exhausted_retry_budget_abandons_the_task_and_blocks_dependents() -> Non
 
 def test_failed_review_keeps_the_result_and_reports_it_unreviewed() -> None:
     workers = keyed({"a": [ok("a")], "b": [ok("b")]})
-    judges = judge({"a": [RuntimeError("judge down")], "b": [ACCEPT]})
+    judges = judge({"a": [RuntimeError("judge down"), RuntimeError("still down")], "b": [ACCEPT]})
     final = run(CHAIN, workers, retries=2, judge_model=judges)
 
     assert final["task_status"] == {"a": S.SUCCEEDED, "b": S.SUCCEEDED}
     [review_failure] = final["review_failures"]
     assert (review_failure.task_id, review_failure.kind) == ("a", FailureKind.EXCEPTION)
     assert "a" not in final["verdicts"]
+    assert len(judges.calls_for("a")) == 2, "the default budget asks a failed review again once"
     assert len(workers.calls_for("a")) == 1, "a judge failure must not cost a worker retry"
     assert run_finished(final["trace"]).detail["unreviewed"] == ["a"]
 

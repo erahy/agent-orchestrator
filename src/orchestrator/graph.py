@@ -116,6 +116,7 @@ def build_graph(
         JUDGE_NODE,
         JudgeNode(
             planner_model if judge_model is None else judge_model,
+            max_attempts=settings.judge_max_attempts,
             timeout_seconds=settings.judge_timeout_seconds,
         ),
     )

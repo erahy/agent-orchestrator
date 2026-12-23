@@ -2,7 +2,7 @@
 
 The judge node runs once after every worker superstep (a plain edge from the worker node), so it
 sees every result that step produced. It reviews each result that is ``succeeded`` and has no
-verdict for its attempt yet, all reviews running concurrently, each under its own timeout.
+verdict for its attempt yet, all reviews running concurrently, each call under its own timeout.
 
 The judge only records verdicts. It never changes a task's status: the scheduler, which runs next,
 turns a ``revise`` or ``retry`` verdict into another attempt or abandons the task when its retry
@@ -10,7 +10,8 @@ budget is spent. Keeping that decision in one place means worker failures and re
 through the same retry policy.
 
 If the review itself fails (provider error, timeout, or a response that is not a valid
-:class:`JudgeOutput`), the result is kept and recorded as a :class:`ReviewFailure`; the task stays
+:class:`JudgeOutput`), the judge is asked again, up to ``max_attempts`` calls per result. When the
+last one fails too, the result is kept and recorded as a :class:`ReviewFailure`; the task stays
 ``succeeded`` but is reported as unreviewed. The reasoning is in
 docs/adr/0003-judge-and-retries.md.
 """
@@ -18,6 +19,7 @@ docs/adr/0003-judge-and-retries.md.
 import asyncio
 import json
 import logging
+from dataclasses import dataclass
 from typing import TypedDict
 
 from pydantic import JsonValue, ValidationError
@@ -59,6 +61,15 @@ class JudgeUpdate(TypedDict):
     verdicts: dict[str, JudgeVerdict]
     review_failures: list[ReviewFailure]
     trace: list[TraceEvent]
+
+
+@dataclass(frozen=True)
+class Review:
+    """How the review of one worker result ended."""
+
+    outcome: JudgeVerdict | ReviewFailure
+    failures: tuple[ReviewFailure, ...] = ()
+    """Every failed call, in order; the last one is ``outcome`` when no call gave a verdict."""
 
 
 def judge_messages(plan: Plan, task: Task, result: WorkerResult) -> list[Message]:
@@ -106,48 +117,113 @@ def results_to_review(state: OrchestratorState) -> list[WorkerResult]:
 
 
 async def review_result(
-    plan: Plan, result: WorkerResult, *, model: StructuredModel, timeout_seconds: float
-) -> JudgeVerdict | ReviewFailure:
+    plan: Plan,
+    result: WorkerResult,
+    *,
+    model: StructuredModel,
+    max_attempts: int,
+    timeout_seconds: float,
+) -> Review:
+    """Ask for a verdict up to ``max_attempts`` times, each call under its own timeout.
+
+    An invalid answer is sent back with the reasons. After an exception or a timeout there is
+    nothing to correct and the same request is repeated.
+    """
     task = next(task for task in plan.tasks if task.id == result.task_id)
-    deadline = asyncio.timeout(timeout_seconds)
-    kind: FailureKind
-    try:
-        with log_context(task_id=task.id, attempt=result.attempt):
-            async with deadline:
-                output = await model.generate(judge_messages(plan, task, result), JudgeOutput)
-    except TimeoutError as error:
-        if deadline.expired():
-            kind, message = FailureKind.TIMEOUT, f"no verdict within {timeout_seconds:g}s"
-        else:
-            kind, message = FailureKind.EXCEPTION, str(error)
-        failure_error: Exception = error
-    except (InvalidModelOutputError, ValidationError) as error:
-        kind, message, failure_error = FailureKind.INVALID_OUTPUT, str(error), error
-    except Exception as error:
-        kind, message, failure_error = FailureKind.EXCEPTION, str(error), error
-    else:
-        return JudgeVerdict(
-            task_id=task.id,
-            attempt=result.attempt,
-            decision=output.decision,
-            reasons=output.reasons,
+    messages = judge_messages(plan, task, result)
+    failures: list[ReviewFailure] = []
+    with log_context(task_id=task.id, attempt=result.attempt):
+        for review_attempt in range(1, max_attempts + 1):
+            feedback: list[Message] = []
+            deadline = asyncio.timeout(timeout_seconds)
+            try:
+                async with deadline:
+                    output = await model.generate(messages, JudgeOutput)
+                verdict = JudgeVerdict(
+                    task_id=task.id,
+                    attempt=result.attempt,
+                    decision=output.decision,
+                    reasons=output.reasons,
+                )
+                return Review(outcome=verdict, failures=tuple(failures))
+            except InvalidModelOutputError as error:
+                kind, message = FailureKind.INVALID_OUTPUT, str(error)
+                error_type = type(error).__name__
+                feedback = _rejection_feedback(error)
+            except ValidationError as error:
+                kind, message = FailureKind.INVALID_OUTPUT, str(error)
+                error_type = type(error).__name__
+            except Exception as error:
+                # A TimeoutError raised by the provider itself is an exception, not our deadline.
+                expired = isinstance(error, TimeoutError) and deadline.expired()
+                kind = FailureKind.TIMEOUT if expired else FailureKind.EXCEPTION
+                message = f"no verdict within {timeout_seconds:g}s" if expired else str(error)
+                error_type = type(error).__name__
+            failure = ReviewFailure(
+                task_id=task.id,
+                attempt=result.attempt,
+                kind=kind,
+                error_type=error_type,
+                message=message,
+            )
+            logger.warning(
+                "review of task %s attempt %d failed on try %d/%d (%s, %s): %s",
+                task.id,
+                result.attempt,
+                review_attempt,
+                max_attempts,
+                kind,
+                error_type,
+                message,
+            )
+            failures.append(failure)
+            messages = [*messages, *feedback]
+    return Review(outcome=failures[-1], failures=tuple(failures))
+
+
+def _rejection_feedback(error: InvalidModelOutputError) -> list[Message]:
+    problems = "\n".join(f"- {detail}" for detail in error.errors) or f"- {error}"
+    return [
+        Message(role=Role.ASSISTANT, content=error.raw_output),
+        Message(
+            role=Role.USER,
+            content=f"That verdict was rejected:\n{problems}\nReturn a corrected verdict.",
+        ),
+    ]
+
+
+def _failure_events(review: Review) -> list[TraceEvent]:
+    """One event per failed call: ``review_failed`` when the review ended with it, else
+    ``review_attempt_failed``."""
+    return [
+        TraceEvent(
+            node=NODE_NAME,
+            event="review_failed" if failure is review.outcome else "review_attempt_failed",
+            task_id=failure.task_id,
+            detail={
+                "attempt": failure.attempt,
+                "review_attempt": review_attempt,
+                "kind": failure.kind.value,
+                "error_type": failure.error_type,
+                "message": failure.message,
+            },
         )
-    return ReviewFailure(
-        task_id=task.id,
-        attempt=result.attempt,
-        kind=kind,
-        error_type=type(failure_error).__name__,
-        message=message,
-    )
+        for review_attempt, failure in enumerate(review.failures, start=1)
+    ]
 
 
 class JudgeNode:
     """LangGraph node: reviews every result the last worker step produced, concurrently."""
 
-    def __init__(self, model: StructuredModel, *, timeout_seconds: float) -> None:
+    def __init__(
+        self, model: StructuredModel, *, max_attempts: int, timeout_seconds: float
+    ) -> None:
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
         if timeout_seconds <= 0:
             raise ValueError(f"timeout_seconds must be positive, got {timeout_seconds}")
         self.model = model
+        self.max_attempts = max_attempts
         self.timeout_seconds = timeout_seconds
 
     async def __call__(self, state: OrchestratorState) -> JudgeUpdate:
@@ -160,40 +236,26 @@ class JudgeNode:
         if plan is None or not pending:
             return JudgeUpdate(verdicts={}, review_failures=[], trace=[])
 
-        outcomes = await asyncio.gather(
+        reviews = await asyncio.gather(
             *(
-                review_result(plan, result, model=self.model, timeout_seconds=self.timeout_seconds)
+                review_result(
+                    plan,
+                    result,
+                    model=self.model,
+                    max_attempts=self.max_attempts,
+                    timeout_seconds=self.timeout_seconds,
+                )
                 for result in pending
             )
         )
         verdicts: dict[str, JudgeVerdict] = {}
         failures: list[ReviewFailure] = []
         trace: list[TraceEvent] = []
-        for outcome in outcomes:
+        for review in reviews:
+            trace.extend(_failure_events(review))
+            outcome = review.outcome
             if isinstance(outcome, ReviewFailure):
                 failures.append(outcome)
-                with log_context(task_id=outcome.task_id, attempt=outcome.attempt):
-                    logger.warning(
-                        "review of task %s attempt %d failed (%s, %s): %s",
-                        outcome.task_id,
-                        outcome.attempt,
-                        outcome.kind,
-                        outcome.error_type,
-                        outcome.message,
-                    )
-                trace.append(
-                    TraceEvent(
-                        node=NODE_NAME,
-                        event="review_failed",
-                        task_id=outcome.task_id,
-                        detail={
-                            "attempt": outcome.attempt,
-                            "kind": outcome.kind.value,
-                            "error_type": outcome.error_type,
-                            "message": outcome.message,
-                        },
-                    )
-                )
                 continue
             verdicts[outcome.task_id] = outcome
             with log_context(task_id=outcome.task_id, attempt=outcome.attempt):

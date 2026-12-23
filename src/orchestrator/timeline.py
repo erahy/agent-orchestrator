@@ -221,11 +221,21 @@ def _describe(
             return f"{task_id} attempt {detail['attempt']}: verdict {detail['decision']}", [
                 f"- {reason}" for reason in _strings(detail.get("reasons"))
             ]
+        case "review_attempt_failed":
+            return (
+                f"{task_id} attempt {detail['attempt']}: review attempt "
+                f"{detail['review_attempt']} FAILED ({detail['kind']}), asking again",
+                [f"why: {detail['error_type']}: {detail.get('message', '')}"],
+            )
         case "review_failed":
-            return f"{task_id} attempt {detail['attempt']}: review FAILED ({detail['kind']})", [
-                f"why: {detail['error_type']}: {detail.get('message', '')}",
-                "result kept but unreviewed; it is left out of the answer",
-            ]
+            return (
+                f"{task_id} attempt {detail['attempt']}: review FAILED ({detail['kind']}) "
+                f"after {detail['review_attempt']} attempt(s)",
+                [
+                    f"why: {detail['error_type']}: {detail.get('message', '')}",
+                    "result kept but unreviewed; it is left out of the answer",
+                ],
+            )
         case "task_retry_scheduled":
             return f"{task_id}: retry as attempt {detail['next_attempt']}", [
                 f"because: {_cause(detail)}"

@@ -77,3 +77,23 @@ unresolved issue.
 - Judge and worker scripts in tests are keyed by the same `Task id:` first line
   (`task_script_key`, renamed from `worker_script_key`).
 - Planner reassignment of abandoned tasks is still open; today abandonment is final.
+
+## Addendum (2026-12-23): a failed review is asked again
+
+Decision 5 gave up on a review after its first failure, and left "re-ask the judge" open because it
+needs a budget of its own. An unreviewed result is left out of the final answer, so one dropped
+connection or malformed verdict could cost the user a good result. The planner and the synthesizer
+already ask again.
+
+- The judge now makes up to `ORCH_JUDGE_MAX_ATTEMPTS` calls per worker result (default 2, 1 restores
+  the old behaviour), each with its own `ORCH_JUDGE_TIMEOUT_SECONDS`. They happen inside the one node
+  execution, so they cost no graph steps, and nothing is taken from the worker's retry budget.
+- An invalid verdict is sent back with the reasons. After an exception or a timeout the same request
+  is repeated.
+- Results are still reviewed concurrently: asking again for one does not delay the calls for the
+  others. The judge step as a whole ends when its slowest review does, so its worst case is now the
+  timeout times the number of attempts.
+- Failing open (decision 5) is unchanged and applies after the last attempt. `ReviewFailure` is
+  recorded only then, and its `attempt` still means the worker attempt.
+- Every failed call is a trace event with a `review_attempt` number: `review_attempt_failed` when the
+  judge was asked again, `review_failed` for the one that ended the review.
