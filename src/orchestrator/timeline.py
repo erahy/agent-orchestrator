@@ -252,8 +252,15 @@ def _describe(
                 f"new task: {detail['title']} (depends on {after})",
                 f"re-pointed to {replacement}: {_listing(detail.get('repointed'))}",
             ]
+        case "reassignment_attempt_failed":
+            return (
+                f"{task_id}: replacement attempt {detail['planner_attempt']} FAILED, asking again",
+                [f"why: {detail['failure']}"],
+            )
         case "reassignment_failed":
-            return f"{task_id}: reassignment FAILED", [
+            asked = detail.get("planner_attempt")
+            after = f" after {asked} attempt(s)" if asked is not None else ""
+            return f"{task_id}: reassignment FAILED{after}", [
                 f"why: {detail['failure']}",
                 "the task stays abandoned; tasks that depend on it stay blocked",
             ]

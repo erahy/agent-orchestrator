@@ -6,7 +6,7 @@ model replays in call order: the plan first, then one reply per reassignment req
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
@@ -25,7 +25,7 @@ from orchestrator.planning import (
     replace_task,
     replacements_made,
 )
-from orchestrator.providers import Delayed, ScriptedModel, ScriptedResponse
+from orchestrator.providers import Delayed, Role, ScriptedModel, ScriptedResponse
 from orchestrator.schema import (
     FailureKind,
     Reassignment,
@@ -36,6 +36,7 @@ from orchestrator.schema import (
     TraceEvent,
 )
 from orchestrator.state import OrchestratorState
+from orchestrator.timeline import render_timeline
 from orchestrator.workers import SchedulerNode, schedule, task_script_key
 from tests.factories import AcceptingJudge, ListingSynthesizer, make_plan, make_task
 
@@ -65,6 +66,7 @@ def run(
     *,
     plan: Mapping[str, Any] = CHAIN,
     max_reassignments: int = 1,
+    planner_max_attempts: int = 1,
 ) -> tuple[dict[str, Any], ScriptedModel, ScriptedModel]:
     planner = ScriptedModel([dict(plan), *planner_replies], name="planner")
     worker_model = ScriptedModel.keyed(workers, key=task_script_key, name="workers")
@@ -72,6 +74,7 @@ def run(
         _env_file=None,
         worker_timeout_seconds=0.1,
         planner_timeout_seconds=0.5,
+        planner_max_attempts=planner_max_attempts,
         max_task_retries=0,
         max_reassignments=max_reassignments,
     )
@@ -238,7 +241,7 @@ def test_unusable_planner_reply_fails_the_reassignment_and_keeps_todays_behaviou
 
     assert final["task_status"] == {"a": S.ABANDONED, "b": S.PENDING}
     assert [t.id for t in final["plan"].tasks] == ["a", "b"], "the plan is unchanged"
-    assert len(planner.calls) == 2, "an unusable reply is not re-asked"
+    assert len(planner.calls) == 2, "one attempt allowed: not asked again"
     assert workers.calls_for("b") == []
     [failed] = events(final["trace"], "reassignment_failed")
     assert (failed.node, failed.task_id) == ("reassign", "a")
@@ -251,6 +254,76 @@ def test_unusable_planner_reply_fails_the_reassignment_and_keeps_todays_behaviou
         ("blocked", "b"),
     ]
     assert report.reassignments == (the_record,)
+
+
+@pytest.mark.parametrize(
+    ("reply", "why", "sent_back"),
+    [
+        ({"id": "a2", "title": "x"}, "invalid_output: ", "instructions"),
+        (task("b"), "invalid_replacement: ", "- task id 'b' is already used in the plan"),
+        (RuntimeError("planner down"), "exception: RuntimeError: planner down", None),
+        (Delayed(30, task("a2")), "timeout: no replacement within 0.5s", None),
+    ],
+)
+def test_a_failed_replacement_is_asked_again_and_the_next_one_runs(
+    reply: ScriptedResponse, why: str, sent_back: str | None
+) -> None:
+    final, planner, _ = run(
+        [reply, task("a2")],
+        {"a": [SLOW], "a2": [ok("a2")], "b": [ok("b")]},
+        planner_max_attempts=2,
+    )
+
+    assert final["task_status"] == {"a": S.ABANDONED, "a2": S.SUCCEEDED, "b": S.SUCCEEDED}
+    assert final["final_report"].outcome is RunOutcome.COMPLETE
+    [asked_again] = events(final["trace"], "reassignment_attempt_failed")
+    assert (asked_again.node, asked_again.task_id) == ("reassign", "a")
+    assert asked_again.detail["planner_attempt"] == 1
+    assert str(asked_again.detail["failure"]).startswith(why)
+    assert len(events(final["trace"], "task_reassigned")) == 1
+    assert events(final["trace"], "reassignment_failed") == []
+    [the_record] = final["reassignments"]
+    assert the_record.accepted, "the failed call is in the trace, not a reassignment of its own"
+
+    _, first, second = planner.calls
+    if sent_back is None:
+        assert second.messages == first.messages, "nothing to correct: the same request again"
+    else:
+        assert second.messages[: len(first.messages)] == first.messages
+        rejected, feedback = second.messages[len(first.messages) :]
+        assert (rejected.role, feedback.role) == (Role.ASSISTANT, Role.USER)
+        assert sent_back in feedback.content
+    timeline = render_timeline(cast(OrchestratorState, final))
+    assert "a: replacement attempt 1 FAILED, asking again" in timeline
+
+
+def test_reassignment_fails_with_the_last_reason_when_every_attempt_does() -> None:
+    final, planner, _ = run(
+        [task("b"), RuntimeError("planner down")],
+        {"a": [SLOW], "b": [ok("b")]},
+        planner_max_attempts=2,
+    )
+
+    assert final["task_status"] == {"a": S.ABANDONED, "b": S.PENDING}
+    assert len(planner.calls) == 3, "the plan and two tries at a replacement"
+    assert len(events(final["trace"], "reassignment_attempt_failed")) == 1
+    [failed] = events(final["trace"], "reassignment_failed")
+    assert failed.detail["planner_attempt"] == 2
+    [the_record] = final["reassignments"]
+    assert the_record.failure == "exception: RuntimeError: planner down"
+    timeline = render_timeline(cast(OrchestratorState, final))
+    assert "a: reassignment FAILED after 2 attempt(s)" in timeline
+
+
+def test_asking_again_does_not_use_up_the_reassignment_budget() -> None:
+    final, _, _ = run(
+        [task("b"), task("a2"), task("b"), task("a3")],
+        {"a": [SLOW], "a2": [SLOW], "a3": [ok("a3")], "b": [ok("b")]},
+        max_reassignments=2,
+        planner_max_attempts=2,
+    )
+    assert reassigned_to(final["reassignments"]) == {"a": "a2", "a2": "a3"}
+    assert final["task_status"]["b"] is S.SUCCEEDED
 
 
 def test_planner_is_given_the_objective_task_and_failure_history() -> None:
@@ -384,15 +457,20 @@ def test_failure_history_lists_failures_and_rejections_in_attempt_order() -> Non
 def test_reassign_node_without_a_plan_changes_nothing() -> None:
     update = asyncio.run(
         reassign_abandoned(
-            OrchestratorState(objective="x"), model=ScriptedModel([]), timeout_seconds=5
+            OrchestratorState(objective="x"),
+            model=ScriptedModel([]),
+            max_attempts=1,
+            timeout_seconds=5,
         )
     )
     assert update == {"plan": None, "task_status": {}, "reassignments": [], "trace": []}
 
 
-def test_reassign_node_timeout_must_be_positive() -> None:
+def test_reassign_node_limits_must_be_positive() -> None:
     with pytest.raises(ValueError, match="must be positive"):
-        ReassignNode(ScriptedModel([]), timeout_seconds=0)
+        ReassignNode(ScriptedModel([]), max_attempts=1, timeout_seconds=0)
+    with pytest.raises(ValueError, match="at least 1"):
+        ReassignNode(ScriptedModel([]), max_attempts=0, timeout_seconds=1)
 
 
 def test_reassignment_record_needs_exactly_one_outcome() -> None:

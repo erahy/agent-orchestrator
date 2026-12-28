@@ -79,9 +79,11 @@ run has been verified yet. Everything marked *planned* below is not implemented.
   rejections). A reply is used only if it is a valid `Task` with a new id, depends on no abandoned
   task and keeps the plan acyclic; it is inserted into the plan and the abandoned task's
   dependants are re-pointed to it, so they run on its result. The abandoned task stays in the
-  plan as `abandoned`. An unusable or late reply is not re-asked: it is recorded as
-  `reassignment_failed` and the task and its dependants are reported as before; a spent budget
-  is recorded the same way, so a replacement of a replacement cannot loop. See
+  plan as `abandoned`. After an unusable reply, an error or a timeout the planner is asked again, up
+  to `ORCH_PLANNER_MAX_ATTEMPTS` calls per abandoned task (default 2); an unusable reply goes back
+  with the reasons. If none is usable, `reassignment_failed` is recorded and the task and its
+  dependants are reported as before; a spent budget is recorded the same way, so a replacement of a
+  replacement cannot loop. See
   [ADR 0006](docs/adr/0006-planner-reassignment.md).
 - **Synthesizer** (`orchestrator.synthesis`): runs once when nothing is left to dispatch. Only
   results the judge accepted are given to the model, which returns a `SynthesisOutput`

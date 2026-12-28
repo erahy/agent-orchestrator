@@ -77,7 +77,10 @@ class OrchestratorSettings(BaseSettings):
         default=2,
         ge=1,
         le=5,
-        description="Planner model calls per run, including re-asks after a rejected plan.",
+        description=(
+            "Planner model calls for the plan, and for each replacement task, including re-asks "
+            "after a failed or rejected answer."
+        ),
     )
     max_reassignments: int = Field(
         default=1,

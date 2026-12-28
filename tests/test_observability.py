@@ -184,9 +184,12 @@ def test_reassignment_lines_name_the_abandoned_task() -> None:
     with logging_to(stream, log_format="json", level=logging.INFO):
         asyncio.run(run_objective(build_graph(model, settings), "Write a brief", settings))
 
-    [line] = [entry for entry in json_lines(stream) if entry["node"] == "reassign"]
-    assert line["task_id"] == "risks"
-    assert "reassignment of risks failed" in line["message"]
+    lines = [entry for entry in json_lines(stream) if entry["node"] == "reassign"]
+    assert {line["task_id"] for line in lines} == {"risks"}
+    first, second, ended = (line["message"] for line in lines)
+    assert "unusable on try 1/2: exception: ProviderRequestError" in first
+    assert "unusable on try 2/2: exception: ProviderRequestError" in second
+    assert ended == "reassignment of risks failed after 2 attempt(s)"
 
 
 def test_each_run_gets_its_own_id(settings: OrchestratorSettings) -> None:

@@ -100,7 +100,11 @@ def build_graph(
     )
     builder.add_node(
         REASSIGN_NODE,
-        ReassignNode(planner_model, timeout_seconds=settings.planner_timeout_seconds),
+        ReassignNode(
+            planner_model,
+            max_attempts=settings.planner_max_attempts,
+            timeout_seconds=settings.planner_timeout_seconds,
+        ),
     )
     builder.add_node(
         WORKER_NODE,

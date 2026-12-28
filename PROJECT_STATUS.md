@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-23 (session 23)
+Last updated: 2026-12-28 (session 24)
 
 ## Objective
 
@@ -92,7 +92,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 6 | Structured outputs | Done (planner Plan, worker WorkerOutput, judge JudgeOutput; ids stamped by the orchestrator) |
 | 7 | Judge node | Done (concurrent reviews, per-call timeout, bounded re-asks, review failures kept as data) |
 | 8 | Conditional graph routing | Done (accept / revise / retry / abandon in the scheduler; scheduler -> synthesizer when nothing is ready) |
-| 9 | Retry and recovery mechanisms | Done (planner and synthesizer re-ask; bounded task retries for failures and rejections; planner reassignment of abandoned tasks bounded per lineage, ADR 0006) |
+| 9 | Retry and recovery mechanisms | Done (every model call is asked again within a bound: planner, judge, synthesizer, replacement tasks; bounded task retries for failures and rejections; planner reassignment of abandoned tasks bounded per lineage, ADR 0006) |
 | 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon -> reassign -> recovered dependant, refused tool call -> calculator call) |
 | 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
@@ -248,6 +248,13 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   `review_failed` for the last) and a timeline line. Only a review whose attempts all fail leaves a
   `ReviewFailure` and an unreviewed result. 8 new test cases; ADR 0003 addendum.
 
+- 2026-12-28 (session 24): an unusable replacement task is asked again in the `reassign` node, up to
+  `ORCH_PLANNER_MAX_ATTEMPTS` calls per abandoned task, each under its own timeout. A reply that is not a
+  valid `Task` or does not fit the plan goes back with the reasons; after an exception or a timeout the
+  same request is repeated. `ORCH_MAX_REASSIGNMENTS` still counts replacements, not calls. Failed calls are
+  `reassignment_attempt_failed` trace events, the last one `reassignment_failed`, both with a
+  `planner_attempt` number and a timeline line. 6 new test cases; ADR 0006 addendum.
+
 ## Known bugs and limitations
 
 - Run trace: events are exported in state order (parallel workers' events are grouped per worker,
@@ -259,8 +266,9 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
 - `docs/graph.md` shows the `Send` fan-out as one dotted edge to a single `worker` node; a
   LangGraph upgrade that changes Mermaid output fails the sync test until the doc is regenerated.
 
-- An unusable or late replacement from the planner is not re-asked (recorded as
-  `reassignment_failed`). Each reassignment costs 2 extra graph steps. ADRs 0002/0003 still describe abandonment as final (kept as historical records).
+- When every attempt at a replacement fails, the task stays abandoned (`reassignment_failed`). Replacements
+  are written one after the other, so the node can take `ORCH_PLANNER_TIMEOUT_SECONDS` x
+  `ORCH_PLANNER_MAX_ATTEMPTS` per abandoned task. Each reassignment costs 2 extra graph steps. ADRs 0002/0003 still describe abandonment as final (kept as historical records).
 - When every review attempt fails, the review fails open (result kept, flagged `unreviewed`). The judge
   step can take `ORCH_JUDGE_TIMEOUT_SECONDS` x `ORCH_JUDGE_MAX_ATTEMPTS`.
   Unreviewed results are not used by the synthesizer; they are listed as unresolved.
@@ -305,6 +313,11 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-28 (session 24): `pytest` 516 passed, 5 skipped (SIGTERM tests, POSIX-only), run as four parallel
+parts, `ruff check`, `ruff format --check`, `mypy src` (33 source files) clean; `python -m
+orchestrator.demo` ends `complete`. Docker image not rebuilt locally (Docker Desktop not running); CI
+builds it on push. No live model run.
 
 2026-12-23 (session 23): `pytest` 510 passed, 5 skipped (SIGTERM tests, POSIX-only), `ruff check`, `ruff
 format --check`, `mypy src` (33 source files) clean; `python -m orchestrator.demo` ends `complete`.
@@ -438,16 +451,15 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-2. Re-ask an unusable or late replacement in `reassign` (see the exact next step).
+2. Check replacement tasks against the tool registry (see the exact next step).
 
 ## Exact next step
 
-Re-ask an unusable replacement in the `reassign` node, the last model call without a second try. A
-timeout, a provider error or a replacement that fails validation is asked again inside the same node
-execution, up to `ORCH_PLANNER_MAX_ATTEMPTS` calls (the same model and role as the plan, so no new
-setting), with the reasons sent back for unusable output. `ORCH_MAX_REASSIGNMENTS` keeps counting
-replacements, not calls. Record each failed attempt in the trace and the timeline; `reassignment_failed`
-stays the event of the last one. Cover a failure then success, every attempt failing, and that the
-recovered replacement is dispatched; ADR 0006 addendum. Docker-free and model-free.
+Check a replacement task's `required_tools` against the registry in the `reassign` node, as the planner
+already does for the plan (`check_tools`). Today a replacement that names an unknown tool is accepted and
+its worker silently runs without it. Pass the registry to `ReassignNode`, list the tools in the request,
+treat an unknown name as an `invalid_replacement` that goes back with the reasons, and change nothing when
+the graph has no registry. Cover a refused name that is corrected, one that never is, and a graph without
+tools; ADR 0010 addendum. Docker-free and model-free.
 
-(Done on 2026-12-23, the previous exact next step: a failed review is asked again.)
+(Done on 2026-12-28, the previous exact next step: an unusable replacement is asked again.)

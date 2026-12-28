@@ -117,3 +117,22 @@ included, was accepted.
 - The planner call in `reassign` has no timeout of its own, like the initial planning call.
   (Changed on 2026-12-19: both calls are bounded by `ORCH_PLANNER_TIMEOUT_SECONDS`, and a late
   replacement is a failed reassignment.)
+
+## Addendum (2026-12-28): an unusable replacement is asked again
+
+The planner had one call to write a replacement. A dropped connection or a reused task id was enough to
+leave the task abandoned and everything behind it blocked, although every other model call in the graph
+already had a second try.
+
+- The `reassign` node now makes up to `ORCH_PLANNER_MAX_ATTEMPTS` calls per abandoned task (default 2, 1
+  restores the old behaviour), each under its own `ORCH_PLANNER_TIMEOUT_SECONDS`. It is the same model in
+  the same role as the initial plan, so there is no new setting.
+- A reply that is not a valid `Task`, or that does not fit the plan (used id, abandoned or unknown
+  dependency, cycle), goes back with the reasons. After an exception or a timeout the same request is
+  repeated.
+- `ORCH_MAX_REASSIGNMENTS` still counts accepted replacements, not calls. The calls happen inside one node
+  execution and cost no graph steps, so the bounds of decision 4 are unchanged.
+- Every failed call is a trace event with a `planner_attempt` number: `reassignment_attempt_failed` when the
+  planner was asked again, `reassignment_failed` for the one that ended it. `Reassignment.failure` holds the
+  last reason. A `reassignment_failed` without the number comes from the scheduler: the budget was spent
+  and nobody was asked.
