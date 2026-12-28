@@ -13,6 +13,7 @@ that names any other tool is rejected (``unknown_tool``) and re-asked (ADR 0010)
 
 import asyncio
 import logging
+from collections.abc import Iterable
 from typing import TypedDict
 
 from orchestrator.observability import log_context
@@ -27,6 +28,7 @@ from orchestrator.schema import (
     Plan,
     PlannerFailure,
     PlannerFailureKind,
+    Task,
     TaskStatus,
     TraceEvent,
 )
@@ -60,31 +62,38 @@ class PlannerUpdate(TypedDict):
     trace: list[TraceEvent]
 
 
-def check_tools(plan: Plan, tools: ToolRegistry) -> None:
-    """Raise :class:`PlanValidationError` if a task names a tool that is not registered."""
+def find_tool_issues(tasks: Iterable[Task], tools: ToolRegistry) -> list[PlanIssue]:
+    """One issue per tool name on ``tasks`` that is not registered."""
     available = ", ".join(tools.names) or "none"
-    issues = [
+    return [
         PlanIssue(
             IssueCode.UNKNOWN_TOOL,
             f"task '{task.id}' requires unknown tool '{name}' (available: {available})",
             (task.id,),
         )
-        for task in plan.tasks
+        for task in tasks
         for name in task.required_tools
         if name not in tools
     ]
+
+
+def check_tools(plan: Plan, tools: ToolRegistry) -> None:
+    """Raise :class:`PlanValidationError` if a task names a tool that is not registered."""
+    issues = find_tool_issues(plan.tasks, tools)
     if issues:
         raise PlanValidationError(issues)
 
 
-def planner_request(objective: str, tools: ToolRegistry | None = None) -> str:
+def tools_section(tools: ToolRegistry | None) -> str:
+    """The part of a request to the planner's model that lists ``tools``; empty without them."""
     if tools is None:
-        return f"Objective:\n{objective}"
+        return ""
     listing = tools.describe() if len(tools) else "none"
-    return (
-        f"Objective:\n{objective}\n\n"
-        f"Tools workers can call (list them in required_tools only where needed):\n{listing}"
-    )
+    return "\n\nTools workers can call (list them in required_tools only where needed):\n" + listing
+
+
+def planner_request(objective: str, tools: ToolRegistry | None = None) -> str:
+    return f"Objective:\n{objective}{tools_section(tools)}"
 
 
 async def plan_objective(

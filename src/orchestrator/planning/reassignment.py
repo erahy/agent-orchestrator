@@ -7,8 +7,9 @@ in plan order, for a single replacement :class:`Task`, giving it the objective, 
 abandoned task and its failure history.
 
 A reply is accepted only if it validates as a ``Task``, uses an id that is new to the plan, does
-not depend on an abandoned task, and the plan with the replacement inserted passes
-:func:`find_plan_issues` (no unknown dependency, no cycle). The replacement goes into the plan
+not depend on an abandoned task, names only registered tools when the graph has a registry, and the
+plan with the replacement inserted passes :func:`find_plan_issues` (no unknown dependency, no
+cycle). The replacement goes into the plan
 right after the abandoned task, tasks that depended on the abandoned task are re-pointed to it,
 and the abandoned task stays in the plan with status ``abandoned``. After an unusable reply, a
 provider error or a call that outlives its deadline the model is asked again, up to ``max_attempts``
@@ -28,6 +29,7 @@ from pydantic import JsonValue, ValidationError
 
 from orchestrator.observability import log_context
 from orchestrator.planning.dependencies import find_plan_issues
+from orchestrator.planning.planner import find_tool_issues, tools_section
 from orchestrator.providers.base import InvalidModelOutputError, Message, Role, StructuredModel
 from orchestrator.schema import (
     JudgeVerdict,
@@ -40,6 +42,7 @@ from orchestrator.schema import (
     Verdict,
 )
 from orchestrator.state import OrchestratorState
+from orchestrator.tools import ToolRegistry
 
 NODE_NAME = "reassign"
 
@@ -163,7 +166,11 @@ def failure_history(state: OrchestratorState, task_id: str) -> list[str]:
 
 
 def reassignment_messages(
-    plan: Plan, statuses: Mapping[str, TaskStatus], task: Task, history: Sequence[str]
+    plan: Plan,
+    statuses: Mapping[str, TaskStatus],
+    task: Task,
+    history: Sequence[str],
+    tools: ToolRegistry | None = None,
 ) -> list[Message]:
     tasks = [
         {
@@ -179,6 +186,7 @@ def reassignment_messages(
         f"Abandoned task:\n{task.model_dump_json(indent=2)}\n\n"
         f"Failure history:\n{chr(10).join(f'- {line}' for line in history) or '- none recorded'}"
         f"\n\nTasks that will depend on the replacement: {', '.join(dependants) or 'none'}"
+        f"{tools_section(tools)}"
     )
     return [
         Message(role=Role.SYSTEM, content=REASSIGNMENT_SYSTEM_PROMPT),
@@ -187,10 +195,16 @@ def reassignment_messages(
 
 
 def replace_task(
-    plan: Plan, statuses: Mapping[str, TaskStatus], abandoned_id: str, replacement: Task
+    plan: Plan,
+    statuses: Mapping[str, TaskStatus],
+    abandoned_id: str,
+    replacement: Task,
+    tools: ToolRegistry | None = None,
 ) -> tuple[Plan | None, list[str]]:
     """The plan with ``replacement`` inserted after ``abandoned_id`` and its dependants
-    re-pointed, or ``None`` and the reasons the replacement cannot be used."""
+    re-pointed, or ``None`` and the reasons the replacement cannot be used.
+
+    Without ``tools`` its tool names are not checked."""
     problems: list[str] = []
     if any(task.id == replacement.id for task in plan.tasks):
         problems.append(f"task id '{replacement.id}' is already used in the plan")
@@ -199,6 +213,8 @@ def replace_task(
         for dep in replacement.depends_on
         if statuses.get(dep) is TaskStatus.ABANDONED
     )
+    if tools is not None:
+        problems.extend(issue.message for issue in find_tool_issues([replacement], tools))
     if problems:
         return None, problems
 
@@ -214,7 +230,12 @@ def replace_task(
 
 
 async def reassign_abandoned(
-    state: OrchestratorState, *, model: StructuredModel, max_attempts: int, timeout_seconds: float
+    state: OrchestratorState,
+    *,
+    model: StructuredModel,
+    max_attempts: int,
+    timeout_seconds: float,
+    tools: ToolRegistry | None = None,
 ) -> ReassignUpdate:
     """Ask the planner for one replacement per task awaiting reassignment, in plan order.
 
@@ -234,10 +255,11 @@ async def reassign_abandoned(
         task = next(item for item in plan.tasks if item.id == task_id)
         origin = lineage_origin(records, task_id)
         reason = abandon_reason(state, task_id)
-        messages = reassignment_messages(plan, statuses, task, failure_history(state, task_id))
+        history = failure_history(state, task_id)
+        messages = reassignment_messages(plan, statuses, task, history, tools)
         with log_context(task_id=task_id):
             outcome, failures = await _ask_until_usable(
-                model, messages, plan, statuses, task_id, max_attempts, timeout_seconds
+                model, messages, plan, statuses, task_id, max_attempts, timeout_seconds, tools
             )
         asked_again = failures[:-1] if outcome is None else failures
         trace.extend(
@@ -319,7 +341,12 @@ class ReassignNode:
     """LangGraph node wrapping :func:`reassign_abandoned` with the planner's model."""
 
     def __init__(
-        self, model: StructuredModel, *, max_attempts: int, timeout_seconds: float
+        self,
+        model: StructuredModel,
+        *,
+        max_attempts: int,
+        timeout_seconds: float,
+        tools: ToolRegistry | None = None,
     ) -> None:
         if max_attempts < 1:
             raise ValueError(f"max_attempts must be at least 1, got {max_attempts}")
@@ -328,6 +355,7 @@ class ReassignNode:
         self.model = model
         self.max_attempts = max_attempts
         self.timeout_seconds = timeout_seconds
+        self.tools = tools
 
     async def __call__(self, state: OrchestratorState) -> ReassignUpdate:
         with log_context(node=NODE_NAME):
@@ -336,6 +364,7 @@ class ReassignNode:
                 model=self.model,
                 max_attempts=self.max_attempts,
                 timeout_seconds=self.timeout_seconds,
+                tools=self.tools,
             )
 
 
@@ -347,6 +376,7 @@ async def _ask_until_usable(
     abandoned_id: str,
     max_attempts: int,
     timeout_seconds: float,
+    tools: ToolRegistry | None,
 ) -> tuple[_Replacement | None, list[str]]:
     """The first usable replacement, or ``None``, and why each earlier call gave none.
 
@@ -356,7 +386,7 @@ async def _ask_until_usable(
     failures: list[str] = []
     for attempt in range(1, max_attempts + 1):
         outcome = await _ask_for_replacement(
-            model, messages, plan, statuses, abandoned_id, timeout_seconds
+            model, messages, plan, statuses, abandoned_id, timeout_seconds, tools
         )
         if isinstance(outcome, _Replacement):
             return outcome, failures
@@ -379,6 +409,7 @@ async def _ask_for_replacement(
     statuses: Mapping[str, TaskStatus],
     abandoned_id: str,
     timeout_seconds: float,
+    tools: ToolRegistry | None,
 ) -> _Replacement | _Unusable:
     deadline = asyncio.timeout(timeout_seconds)
     try:
@@ -397,7 +428,7 @@ async def _ask_for_replacement(
         return _Unusable(f"invalid_output: {type(error).__name__}: {error}")
     except Exception as error:
         return _Unusable(f"exception: {type(error).__name__}: {error}")
-    new_plan, problems = replace_task(plan, statuses, abandoned_id, replacement)
+    new_plan, problems = replace_task(plan, statuses, abandoned_id, replacement, tools)
     if new_plan is None:
         return _Unusable(
             f"invalid_replacement: {'; '.join(problems)}",

@@ -52,7 +52,7 @@ run has been verified yet. Everything marked *planned* below is not implemented.
   `date_calculator` counts the days between two ISO dates or moves a date by years, months, weeks
   and days. It never reads the clock, so a task that depends on today's date must state it.
   With `build_graph(..., tools=default_tools())` (the `run` command does this), the planner sees
-  the registered tools and a plan naming any other tool is rejected and re-asked; a worker whose
+  the registered tools and a plan or a replacement task naming any other tool is rejected and re-asked; a worker whose
   task lists a registered tool runs a loop of turns: the model returns either a tool call or its
   final output, at most `ORCH_MAX_TOOL_CALLS` calls (default 5) per attempt, all under the
   attempt timeout. A forbidden tool, bad arguments or a tool error is reported back to the model,
@@ -77,7 +77,7 @@ run has been verified yet. Everything marked *planned* below is not implemented.
   `reassign` node, which asks the planner's model for one replacement `Task`, giving it the
   objective, the plan, the abandoned task and its failure history (failures and judge
   rejections). A reply is used only if it is a valid `Task` with a new id, depends on no abandoned
-  task and keeps the plan acyclic; it is inserted into the plan and the abandoned task's
+  task, names only registered tools (when the graph has a registry) and keeps the plan acyclic; it is inserted into the plan and the abandoned task's
   dependants are re-pointed to it, so they run on its result. The abandoned task stays in the
   plan as `abandoned`. After an unusable reply, an error or a timeout the planner is asked again, up
   to `ORCH_PLANNER_MAX_ATTEMPTS` calls per abandoned task (default 2); an unusable reply goes back

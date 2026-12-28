@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-28 (session 24)
+Last updated: 2026-12-28 (session 25)
 
 ## Objective
 
@@ -98,7 +98,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server) |
 | 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, CI on GitHub Actions, Docker image for the demo and `run`, `docker stop` keeps a run's state on Linux; no release) |
-| – | Worker tools | Done for offline tools (ADR 0010: registry, planner check, bounded tool loop, calculator, date calculator; the calculator is shown in the failure demo); no tool with side effects |
+| – | Worker tools | Done for offline tools (ADR 0010: registry, check of plans and replacement tasks, bounded tool loop, calculator, date calculator; the calculator is shown in the failure demo); no tool with side effects |
 | – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP and a scripted localhost server, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
 
@@ -255,6 +255,12 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   `reassignment_attempt_failed` trace events, the last one `reassignment_failed`, both with a
   `planner_attempt` number and a timeline line. 6 new test cases; ADR 0006 addendum.
 
+- 2026-12-28 (session 25): replacement tasks are checked against the tool registry. The `reassign`
+  request lists the tools like the planner's, and a replacement naming an unknown one is an
+  `invalid_replacement` that goes back with the reasons, together with any other problem of the reply.
+  Before, its worker silently ran without the tool. Without a registry nothing is checked. 3 new test
+  cases; ADR 0010 addendum.
+
 ## Known bugs and limitations
 
 - Run trace: events are exported in state order (parallel workers' events are grouped per worker,
@@ -289,8 +295,8 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
 - Tools run only when the graph is built with a registry (`run` and the demo pass the
   calculator). ADR 0010 still says the demo runs without a registry (kept as a historical
   record). The demo's tool loop is scripted, so it shows the loop and the timeline, not how a
-  model uses the tool. Replacement tasks from `reassign` are
-  not checked against the registry; a worker only offers tools that are registered. The judge sees
+  model uses the tool. A replacement task that names an unknown tool on every try leaves its task
+  abandoned. The judge sees
   the final output, not the tool transcript. Tool results go into the trace verbatim (cut at 500
   characters). The `WorkerTurn` format has never met a real model.
 - The image installs the dependency ranges of `pyproject.toml`, not a lock file, so two builds can
@@ -313,6 +319,11 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-28 (session 25): `pytest` 519 passed, 5 skipped (SIGTERM tests, POSIX-only), run as two parallel
+parts, `ruff check`, `ruff format --check`, `mypy src` (33 source files) clean; `python -m
+orchestrator.demo` ends `complete` and the graph doc is up to date. Docker image not rebuilt locally
+(Docker Desktop not running); CI builds it on push. No live model run.
 
 2026-12-28 (session 24): `pytest` 516 passed, 5 skipped (SIGTERM tests, POSIX-only), run as four parallel
 parts, `ruff check`, `ruff format --check`, `mypy src` (33 source files) clean; `python -m
@@ -451,15 +462,16 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-2. Check replacement tasks against the tool registry (see the exact next step).
+2. A demo scenario that ends `partial` (see the exact next step).
 
 ## Exact next step
 
-Check a replacement task's `required_tools` against the registry in the `reassign` node, as the planner
-already does for the plan (`check_tools`). Today a replacement that names an unknown tool is accepted and
-its worker silently runs without it. Pass the registry to `ReassignNode`, list the tools in the request,
-treat an unknown name as an `invalid_replacement` that goes back with the reasons, and change nothing when
-the graph has no registry. Cover a refused name that is corrected, one that never is, and a graph without
-tools; ADR 0010 addendum. Docker-free and model-free.
+Week 5 asks for realistic end-to-end workflows. Add a second deterministic scenario to
+`python -m orchestrator.demo` (`--scenario recovery|unrecovered`, default the current one) in which
+recovery does not succeed: a task fails every attempt, its replacement names an unregistered tool and is
+corrected, the replacement fails too, its dependant stays blocked and the report ends `partial` with the
+unresolved issues. Today the demo only shows the run that ends `complete`; the bounded, honest failure is
+covered by tests only. Test the timeline and the report, and show the output in the README. Docker-free
+and model-free.
 
-(Done on 2026-12-28, the previous exact next step: an unusable replacement is asked again.)
+(Done on 2026-12-28, the previous exact next step: replacement tasks are checked against the registry.)

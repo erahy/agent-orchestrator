@@ -1,7 +1,7 @@
 # ADR 0010: Tool calls inside a worker attempt
 
 - Status: accepted
-- Date: 2026-12-17
+- Date: 2026-12-17 (decision 4 extended on 2026-12-28)
 - Amends: ADR 0002 (what one worker attempt is)
 
 ## Context
@@ -53,6 +53,7 @@ With a registry, the planner prompt lists each tool with its description, and a 
 unknown tool is rejected as `invalid_plan` (issue code `unknown_tool`) and re-asked like a cycle.
 A worker only offers tools that are both listed on its task and registered, which also covers
 replacement tasks written by `reassign`, whose tool names are not checked.
+(Changed on 2026-12-28: see the addendum.)
 
 ### 5. First tool: an offline calculator that never calls `eval`
 
@@ -81,3 +82,17 @@ because they need a holiday calendar the tool does not have.
 - Tool results enter the trace verbatim (truncated to 500 characters). A tool that returns secrets
   would leak them into `run.json`; the calculator cannot.
 - The judge sees the final output only, not the tool transcript.
+
+## Addendum (2026-12-28): replacement tasks are checked too
+
+Decision 4 left the tool names of a replacement task unchecked. A replacement naming a tool that does not
+exist was accepted, and its worker then ran without it: the run spent its only replacement on a task that
+could not be done as written, and nothing in the trace said so.
+
+- With a registry, the `reassign` request ends with the same list of tools as the planner's, and an
+  unknown name makes the reply an `invalid_replacement`. It goes back with the reasons, in the same
+  message as any other problem with the reply, within the bound of ADR 0006's addendum.
+- When every try names an unknown tool, the reassignment fails and the task stays abandoned. Dropping
+  the unknown name and running the task anyway was not chosen: its instructions were written for that tool.
+- Without a registry nothing is checked, as for plans. The worker's own filter stays, because a task can
+  also reach it from a plan built without the planner node.

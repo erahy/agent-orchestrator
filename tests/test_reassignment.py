@@ -37,6 +37,7 @@ from orchestrator.schema import (
 )
 from orchestrator.state import OrchestratorState
 from orchestrator.timeline import render_timeline
+from orchestrator.tools import ToolRegistry, default_tools
 from orchestrator.workers import SchedulerNode, schedule, task_script_key
 from tests.factories import AcceptingJudge, ListingSynthesizer, make_plan, make_task
 
@@ -67,6 +68,7 @@ def run(
     plan: Mapping[str, Any] = CHAIN,
     max_reassignments: int = 1,
     planner_max_attempts: int = 1,
+    tools: ToolRegistry | None = None,
 ) -> tuple[dict[str, Any], ScriptedModel, ScriptedModel]:
     planner = ScriptedModel([dict(plan), *planner_replies], name="planner")
     worker_model = ScriptedModel.keyed(workers, key=task_script_key, name="workers")
@@ -84,6 +86,7 @@ def run(
         worker_model=worker_model,
         judge_model=AcceptingJudge(),
         synthesizer_model=ListingSynthesizer(),
+        tools=tools,
     )
     final = asyncio.run(
         graph.ainvoke({"objective": plan["objective"]}, config=run_config(settings))
@@ -341,6 +344,55 @@ def test_planner_is_given_the_objective_task_and_failure_history() -> None:
     assert '"status": "abandoned"' in prompt
     assert "- attempt 1 failed (exception, RuntimeError): feed offline" in prompt
     assert prompt.endswith("Tasks that will depend on the replacement: b")
+
+
+def test_a_replacement_with_an_unregistered_tool_is_sent_back_and_corrected() -> None:
+    final, planner, _ = run(
+        [
+            {**task("a2"), "required_tools": ["search", "calculator"]},
+            {**task("a2"), "required_tools": ["calculator"]},
+        ],
+        {"a": [SLOW], "a2": [{"output": ok("a2")}], "b": [ok("b")]},
+        planner_max_attempts=2,
+        tools=default_tools(),
+    )
+
+    assert final["task_status"] == {"a": S.ABANDONED, "a2": S.SUCCEEDED, "b": S.SUCCEEDED}
+    assert final["plan"].tasks[1].required_tools == ("calculator",)
+    problem = "task 'a2' requires unknown tool 'search' (available: calculator, date_calculator)"
+    [again] = events(final["trace"], "reassignment_attempt_failed")
+    assert again.detail["failure"] == f"invalid_replacement: {problem}"
+    first, second = planner.calls[1:]
+    assert "Tools workers can call" in first.messages[-1].content
+    assert "- calculator: " in first.messages[-1].content
+    assert second.messages[-1].content.startswith(f"That replacement was rejected:\n- {problem}\n")
+
+
+def test_a_replacement_that_keeps_naming_an_unregistered_tool_is_not_used() -> None:
+    reply = {**task("a"), "required_tools": ["search"]}
+    final, planner, workers = run(
+        [reply, reply],
+        {"a": [SLOW]},
+        planner_max_attempts=2,
+        tools=default_tools(),
+    )
+
+    assert final["task_status"] == {"a": S.ABANDONED, "b": S.PENDING}
+    assert len(planner.calls) == 3
+    assert len(workers.calls) == 1, "no worker ran for the refused replacement"
+    [failed] = final["reassignments"]
+    assert failed.failure is not None
+    assert "task id 'a' is already used in the plan; task 'a' requires unknown" in failed.failure
+    assert final["final_report"].outcome is not RunOutcome.COMPLETE
+
+
+def test_without_a_registry_a_replacement_may_name_any_tool() -> None:
+    final, planner, _ = run(
+        [{**task("a2"), "required_tools": ["search"]}],
+        {"a": [SLOW], "a2": [ok("a2")], "b": [ok("b")]},
+    )
+    assert final["task_status"]["a2"] is S.SUCCEEDED
+    assert "Tools workers can call" not in planner.calls[1].messages[-1].content
 
 
 # --- scheduler decisions -------------------------------------------------------------------

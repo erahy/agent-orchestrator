@@ -77,9 +77,9 @@ def build_graph(
     (``ScriptedModel.keyed(..., key=task_script_key)``) so concurrent calls replay
     deterministically.
 
-    ``tools`` turns tool use on (ADR 0010): the planner may only name these tools, and workers
-    whose task lists one of them can call it, up to ``settings.max_tool_calls`` times per attempt.
-    Without it, tool names stay plain text in the prompts.
+    ``tools`` turns tool use on (ADR 0010): plans and replacement tasks may only name these
+    tools, and workers whose task lists one of them can call it, up to ``settings.max_tool_calls``
+    times per attempt. Without it, tool names stay plain text in the prompts.
     """
     builder = StateGraph(OrchestratorState)
     builder.add_node(
@@ -104,6 +104,7 @@ def build_graph(
             planner_model,
             max_attempts=settings.planner_max_attempts,
             timeout_seconds=settings.planner_timeout_seconds,
+            tools=tools,
         ),
     )
     builder.add_node(
