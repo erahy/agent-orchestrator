@@ -49,6 +49,9 @@ jobs:
           set -o pipefail
           docker run --rm --network none agent-orchestrator | tee demo.txt
           grep -q "outcome:  complete" demo.txt
+          docker run --rm --network none agent-orchestrator \
+            python -m orchestrator.demo --scenario unrecovered | tee demo.txt
+          grep -q "outcome:  partial" demo.txt
       - name: The run command refuses to start without a model
         run: |
           status=0

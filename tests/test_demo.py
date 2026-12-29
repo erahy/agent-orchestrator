@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 
 from orchestrator.demo import demo_settings, main, run_demo
-from orchestrator.schema import FailureKind, RunOutcome, TaskStatus, Verdict
+from orchestrator.demo_scenarios import RECOVERY, SCENARIOS, UNRECOVERED, DemoScenario
+from orchestrator.schema import FailureKind, IssueKind, RunOutcome, TaskStatus, Verdict
 from orchestrator.state import OrchestratorState
 from orchestrator.timeline import ordered_trace, render_timeline
 from orchestrator.tools import default_tools
@@ -540,3 +541,93 @@ def test_module_writes_the_trace_file_as_a_script(tmp_path: Path) -> None:
     assert loaded.final_report is not None
     assert loaded.final_report.outcome is RunOutcome.COMPLETE
     assert str(tmp_path) not in (tmp_path / "run.json").read_text(encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def unrecovered_state() -> OrchestratorState:
+    return asyncio.run(run_demo(UNRECOVERED))
+
+
+def test_unrecovered_run_ends_with_an_abandoned_replacement_and_a_blocked_task(
+    unrecovered_state: OrchestratorState,
+) -> None:
+    assert unrecovered_state["task_status"] == {
+        "figures": TaskStatus.SUCCEEDED,
+        "prices": TaskStatus.ABANDONED,
+        "quotes": TaskStatus.ABANDONED,
+        "compare": TaskStatus.PENDING,
+    }
+    assert sorted((f.task_id, f.attempt, f.kind) for f in unrecovered_state["task_failures"]) == [
+        ("prices", 1, FailureKind.TIMEOUT),
+        ("prices", 2, FailureKind.TIMEOUT),
+        ("prices", 3, FailureKind.TIMEOUT),
+        ("quotes", 1, FailureKind.EXCEPTION),
+    ]
+    rejected = [
+        (e.task_id, e.detail["attempt"])
+        for e in unrecovered_state["trace"]
+        if e.event == "result_rejected"
+    ]
+    assert rejected == [("quotes", 2), ("quotes", 3)]
+    assert not [e for e in unrecovered_state["trace"] if e.task_id == "compare"]
+
+
+def test_unrecovered_replacement_is_corrected_once_and_not_replaced_again(
+    unrecovered_state: OrchestratorState,
+) -> None:
+    events = [
+        (e.node, e.event, e.task_id)
+        for e in unrecovered_state["trace"]
+        if "reassign" in e.event or e.node == "reassign"
+    ]
+    assert events == [
+        ("reassign", "reassignment_attempt_failed", "prices"),
+        ("reassign", "task_reassigned", "prices"),
+        ("scheduler", "reassignment_failed", "quotes"),
+    ]
+    [refused] = [e for e in unrecovered_state["trace"] if e.event == "reassignment_attempt_failed"]
+    assert "unknown tool 'web_search'" in str(refused.detail["failure"])
+    replaced, spent = unrecovered_state["reassignments"]
+    assert (replaced.abandoned_id, replaced.replacement_id) == ("prices", "quotes")
+    assert (spent.abandoned_id, spent.origin_id, spent.replacement_id) == ("quotes", "prices", None)
+    assert spent.failure is not None
+    assert "budget spent" in spent.failure
+
+
+def test_unrecovered_report_is_partial_and_lists_what_is_missing(
+    unrecovered_state: OrchestratorState,
+) -> None:
+    report = unrecovered_state["final_report"]
+    assert report is not None
+    assert report.outcome is RunOutcome.PARTIAL
+    assert report.accepted == ("figures",)
+    assert [(issue.kind, issue.task_id) for issue in report.unresolved] == [
+        (IssueKind.ABANDONED, "quotes"),
+        (IssueKind.BLOCKED, "compare"),
+        (IssueKind.MODEL_NOTED, None),
+    ]
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS.values(), ids=lambda s: s.name)
+def test_readme_shows_the_real_output(scenario: DemoScenario) -> None:
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    first = {
+        RECOVERY.name: "Timeline\n",
+        UNRECOVERED.name: "  scheduler   prices: ABANDONED",
+    }[scenario.name]
+    timeline = render_timeline(asyncio.run(run_demo(scenario)))
+    assert f"```text\n{timeline[timeline.index(first) :]}\n```" in readme
+
+
+def test_main_runs_the_chosen_scenario(
+    unrecovered_state: OrchestratorState, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["--scenario", "unrecovered"]) == 0
+    assert capsys.readouterr().out == render_timeline(unrecovered_state) + "\n"
+
+
+def test_main_refuses_an_unknown_scenario(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        main(["--scenario", "nope"])
+    assert stopped.value.code == 2
+    assert "invalid choice: 'nope'" in capsys.readouterr().err

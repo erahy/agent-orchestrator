@@ -136,3 +136,10 @@ already had a second try.
   planner was asked again, `reassignment_failed` for the one that ended it. `Reassignment.failure` holds the
   last reason. A `reassignment_failed` without the number comes from the scheduler: the budget was spent
   and nobody was asked.
+
+## Addendum (2026-12-29): the bound is part of the demo
+
+The demo showed only the run in which the replacement works. `python -m orchestrator.demo --scenario
+unrecovered` shows decision 4 taking effect: the replacement fails too, the lineage's budget is spent, the
+dependant stays blocked and the report is `partial`. It is a scenario of its own rather than more tasks in
+the first one, because one run has one outcome.

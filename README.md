@@ -370,7 +370,7 @@ bad key) fails at once with `ProviderRequestError`. The API key is never logged.
 .venv\Scripts\python -m orchestrator.demo
 ```
 
-Runs a five-task plan (six tasks after the reassignment) with scripted models (no LLM, no
+Runs the default scenario, `--scenario recovery`: a five-task plan (six tasks after the reassignment) with scripted models (no LLM, no
 network, no randomness; about two seconds including interpreter start-up) and the built-in tool
 registry (`default_tools()`), and prints a timeline built from the run's trace,
 then the final report:
@@ -498,7 +498,90 @@ Final report
   unresolved issues: none
 ```
 
-`run_demo()` returns the final graph state and `render_timeline(state)` renders it, so tests
+### When recovery fails
+
+```powershell
+.venv\Scripts\python -m orchestrator.demo --scenario unrecovered
+```
+
+The second scenario reaches every bound. `prices` times out three times and is abandoned. The
+planner's first replacement needs a tool that is not registered, so it is sent back once and
+corrected. The replacement `quotes` then fails as well: one exception, then two results the judge
+does not accept. The one replacement allowed for `prices` is spent, so the run stops trying.
+`compare` waits on `quotes` and never runs. The report is `partial`: it answers from `figures`
+alone and names what is missing, and the orchestrator adds those issues itself, whatever the
+synthesizer's model says. The exit code is still 0, because the run ended with a report. The output
+from the first abandoned task on:
+
+```text
+  scheduler   prices: ABANDONED, retry budget exhausted after 3 attempt(s)  [failed -> abandoned]
+              last cause: attempt 3 failed (timeout, TimeoutError)
+
+  reassign    prices: replacement attempt 1 FAILED, asking again
+              why: invalid_replacement: task 'quotes' requires unknown tool 'web_search' (available:
+                calculator, date_calculator)
+  reassign    prices: REASSIGNED to new task quotes  [quotes: pending]
+              because: attempt 3 failed (timeout, TimeoutError): no response within 0.2s
+              new task: Collect installer quotes (depends on none)
+              re-pointed to quotes: compare
+
+  scheduler   dispatch quotes attempt 1  [pending -> running]
+  worker      quotes attempt 1 FAILED (exception)  [running -> failed]
+              why: ConnectionError: installer directory refused the connection
+              detected: the worker caught the exception raised by the model call
+
+  scheduler   quotes: retry as attempt 2  [failed -> retrying]
+              because: attempt 1 failed (exception, ConnectionError)
+  scheduler   dispatch quotes attempt 2  [retrying -> running]
+  worker      quotes attempt 2 returned a valid result  [running -> succeeded]
+  judge       quotes attempt 2: verdict revise
+              - the quotes are from 2023, the task asks for 2026
+
+  scheduler   quotes: retry as attempt 3  [succeeded -> retrying]
+              because: the judge asked to revise attempt 2: the quotes are from 2023, the task asks
+                for 2026
+  scheduler   dispatch quotes attempt 3  [retrying -> running]
+  worker      quotes attempt 3 started with the judge's feedback
+              - the quotes are from 2023, the task asks for 2026
+  worker      quotes attempt 3 returned a valid result  [running -> succeeded]
+  judge       quotes attempt 3: verdict revise
+              - one quote is not enough for a median
+
+  scheduler   quotes: ABANDONED, retry budget exhausted after 3 attempt(s)  [succeeded -> abandoned]
+              last cause: the judge asked to revise attempt 3: one quote is not enough for a median
+  scheduler   quotes: reassignment FAILED
+              why: reassignment budget spent: 1 of 1 replacement(s) already made for 'prices'
+              the task stays abandoned; tasks that depend on it stay blocked
+  scheduler   nothing left to dispatch, run finished
+              succeeded: figures
+              abandoned: prices (reassigned to quotes), quotes
+              blocked: compare (waits on abandoned quotes)
+
+  synthesizer final report built: outcome partial, accepted figures
+
+Final report
+  outcome:  partial
+  accepted: figures
+  summary:  Public reports put the average installed heat-pump price in Germany at EUR 27,500.
+            Current market prices could not be established.
+  contributions:
+    figures   average installed price
+  reassignments:
+    prices    replaced by quotes
+      after: attempt 3 failed (timeout, TimeoutError): no response within 0.2s
+    quotes    not replaced: reassignment budget spent: 1 of 1 replacement(s) already made for
+      'prices'
+      after: attempt 3 rejected by the judge (revise): one quote is not enough for a median
+  unresolved issues:
+    abandoned [quotes]: attempt 3 rejected by the judge (revise): one quote is not enough for a
+      median
+    blocked [compare]: not run: depends on abandoned quotes
+    model_noted: The reported average has not been compared with current quotes.
+```
+
+### Using it in tests
+
+`run_demo(scenario)` returns the final graph state and `render_timeline(state)` renders it, so tests
 (`tests/test_demo.py`) assert the exact event sequence and report without parsing stdout. The
 timeline contains no timestamps or durations, so two runs print the same text.
 
@@ -679,6 +762,7 @@ src/orchestrator/
   observability.py          log context, JSON and text log formats
   timeline.py               plain-text timeline and final report of a run
   demo.py                   deterministic failure demo (python -m orchestrator.demo)
+  demo_scenarios.py         its scripts: a run that recovers and one that cannot
   planning/dependencies.py  plan validation, layers, ready/blocked sets
   planning/planner.py       planner node
   planning/reassignment.py  reassign node: one replacement task for an abandoned task

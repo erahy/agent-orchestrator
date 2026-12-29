@@ -93,7 +93,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 7 | Judge node | Done (concurrent reviews, per-call timeout, bounded re-asks, review failures kept as data) |
 | 8 | Conditional graph routing | Done (accept / revise / retry / abandon in the scheduler; scheduler -> synthesizer when nothing is ready) |
 | 9 | Retry and recovery mechanisms | Done (every model call is asked again within a bound: planner, judge, synthesizer, replacement tasks; bounded task retries for failures and rejections; planner reassignment of abandoned tasks bounded per lineage, ADR 0006) |
-| 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon -> reassign -> recovered dependant, refused tool call -> calculator call) |
+| 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon -> reassign -> recovered dependant, refused tool call -> calculator call; `--scenario unrecovered`: abandoned replacement, spent budget, blocked dependant, outcome `partial`) |
 | 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server) |
@@ -261,8 +261,15 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   Before, its worker silently ran without the tool. Without a registry nothing is checked. 3 new test
   cases; ADR 0010 addendum.
 
+- 2026-12-29 (session 26): second demo scenario, `python -m orchestrator.demo --scenario unrecovered`:
+  `prices` is abandoned, its replacement is refused once for an unregistered tool and corrected, then fails
+  too (one exception, two rejected results), the budget is spent, `compare` stays blocked and the report
+  ends `partial`. The scripts of both scenarios moved to `demo_scenarios.py`. The README blocks of both are
+  compared with the real output, and CI runs both in the image. 7 new test cases; ADR 0006 addendum.
+
 ## Known bugs and limitations
 
+- The demo exits 0 for a `partial` run too, because the run ended with a report; read the outcome line.
 - Run trace: events are exported in state order (parallel workers' events are grouped per worker,
   not sorted by timestamp); `results` and `verdicts` hold the latest attempt only (earlier ones are
   in `trace` and `task_failures`); failure messages are verbatim exception text, so with a real
@@ -319,6 +326,11 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-29 (session 26): `pytest` 526 passed, 5 skipped (SIGTERM tests, POSIX-only), run as two parallel
+parts, `ruff check`, `ruff format --check`, `mypy src` (34 source files) clean; `python -m
+orchestrator.demo` ends `complete`, with `--scenario unrecovered` `partial`. Docker image not rebuilt
+locally (Docker Desktop not running); CI builds it on push. No live model run.
 
 2026-12-28 (session 25): `pytest` 519 passed, 5 skipped (SIGTERM tests, POSIX-only), run as two parallel
 parts, `ruff check`, `ruff format --check`, `mypy src` (33 source files) clean; `python -m
@@ -462,16 +474,15 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-2. A demo scenario that ends `partial` (see the exact next step).
+2. Reading a saved run trace as a timeline (see the exact next step).
 
 ## Exact next step
 
-Week 5 asks for realistic end-to-end workflows. Add a second deterministic scenario to
-`python -m orchestrator.demo` (`--scenario recovery|unrecovered`, default the current one) in which
-recovery does not succeed: a task fails every attempt, its replacement names an unregistered tool and is
-corrected, the replacement fails too, its dependant stays blocked and the report ends `partial` with the
-unresolved issues. Today the demo only shows the run that ends `complete`; the bounded, honest failure is
-covered by tests only. Test the timeline and the report, and show the output in the README. Docker-free
-and model-free.
+Add `python -m orchestrator show RUN.json`: print a saved run trace as the timeline and final report that
+the run printed when it ended. `run --trace-out` and the demo write the file, but reading it back takes
+Python code. `RunTrace` mirrors the graph state, so `render_timeline` can be reused; it needs a conversion
+from `RunTrace` to the state, and exit code 2 with one line for a missing, damaged or newer file. Test that
+the output equals the original run's for both demo scenarios and for an interrupted run. Docker-free and
+model-free.
 
-(Done on 2026-12-28, the previous exact next step: replacement tasks are checked against the registry.)
+(Done on 2026-12-29, the previous exact next step: a demo scenario in which recovery fails.)
