@@ -7,6 +7,7 @@ from orchestrator.tracing.export import (
     build_run_trace,
     dump_run_trace,
     load_run_trace,
+    restore_state,
     write_run_trace,
 )
 
@@ -19,5 +20,6 @@ __all__ = [
     "build_run_trace",
     "dump_run_trace",
     "load_run_trace",
+    "restore_state",
     "write_run_trace",
 ]

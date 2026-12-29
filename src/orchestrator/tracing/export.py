@@ -3,6 +3,8 @@
 :func:`build_run_trace` copies a final :class:`OrchestratorState` into a :class:`RunTrace`,
 :func:`write_run_trace` writes it and :func:`load_run_trace` reads it back, so
 ``load_run_trace(path) == build_run_trace(state)`` after ``write_run_trace(state, path)``.
+:func:`restore_state` turns a loaded trace back into a state, for code that reads states, such as
+:func:`orchestrator.timeline.render_timeline`.
 
 The file is UTF-8 JSON with sorted keys, two-space indentation and ``\\n`` line endings. It holds
 what the state holds and why the run stopped early, if it did: no file paths, host names, settings
@@ -116,6 +118,31 @@ def build_run_trace(state: OrchestratorState, *, stopped: StopReason | None = No
         final_report=state.get("final_report"),
         stopped=stopped,
     )
+
+
+def restore_state(run_trace: RunTrace) -> OrchestratorState:
+    """The graph state ``run_trace`` was built from: the inverse of :func:`build_run_trace`.
+
+    Keys the run never wrote come back empty instead of missing, and ``stopped`` is not part of
+    the state. For reading only: the state does not say which node was to run next, so a run cannot
+    be continued from it.
+    """
+    state = OrchestratorState(
+        objective=run_trace.objective,
+        plan=run_trace.plan,
+        task_status=dict(run_trace.task_status),
+        results=dict(run_trace.results),
+        task_failures=list(run_trace.task_failures),
+        planner_failures=list(run_trace.planner_failures),
+        verdicts=dict(run_trace.verdicts),
+        review_failures=list(run_trace.review_failures),
+        reassignments=list(run_trace.reassignments),
+        trace=list(run_trace.trace),
+        final_report=run_trace.final_report,
+    )
+    if run_trace.run_id is not None:
+        state["run_id"] = run_trace.run_id
+    return state
 
 
 def dump_run_trace(run_trace: RunTrace) -> str:

@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-28 (session 25)
+Last updated: 2026-12-29 (session 27)
 
 ## Objective
 
@@ -94,7 +94,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 8 | Conditional graph routing | Done (accept / revise / retry / abandon in the scheduler; scheduler -> synthesizer when nothing is ready) |
 | 9 | Retry and recovery mechanisms | Done (every model call is asked again within a bound: planner, judge, synthesizer, replacement tasks; bounded task retries for failures and rejections; planner reassignment of abandoned tasks bounded per lineage, ADR 0006) |
 | 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon -> reassign -> recovered dependant, refused tool call -> calculator call; `--scenario unrecovered`: abandoned replacement, spent budget, blocked dependant, outcome `partial`) |
-| 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
+| 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`, read back by `show`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server) |
 | 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, CI on GitHub Actions, Docker image for the demo and `run`, `docker stop` keeps a run's state on Linux; no release) |
@@ -267,7 +267,14 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   ends `partial`. The scripts of both scenarios moved to `demo_scenarios.py`. The README blocks of both are
   compared with the real output, and CI runs both in the image. 7 new test cases; ADR 0006 addendum.
 
+- 2026-12-29 (session 27): `python -m orchestrator show RUN.json` prints a saved run trace as the timeline and
+  final report of the run. `tracing.restore_state` is the inverse of `build_run_trace`. A run that stopped
+  early gets a note on stderr; a missing, damaged, edited or newer file is one line and exit code 2. 7 new test
+  cases; ADR 0007 addendum.
+
 ## Known bugs and limitations
+
+- `show` reads only the current `schema_version`, like `load_run_trace`, and cannot tell Ctrl+C from SIGTERM.
 
 - The demo exits 0 for a `partial` run too, because the run ended with a report; read the outcome line.
 - Run trace: events are exported in state order (parallel workers' events are grouped per worker,
@@ -326,6 +333,11 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-29 (session 27): `pytest` 533 passed, 5 skipped (SIGTERM tests, POSIX-only), run as two parallel
+parts, `ruff check`, `ruff format --check`, `mypy src` (34 source files) clean; `show` run by hand on a
+saved `unrecovered` demo gives the demo's own output. Docker image not rebuilt locally (Docker Desktop not
+running); CI builds it on push. No live model run.
 
 2026-12-29 (session 26): `pytest` 526 passed, 5 skipped (SIGTERM tests, POSIX-only), run as two parallel
 parts, `ruff check`, `ruff format --check`, `mypy src` (34 source files) clean; `python -m
@@ -474,15 +486,14 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-2. Reading a saved run trace as a timeline (see the exact next step).
+2. Release preparation (see the exact next step).
 
 ## Exact next step
 
-Add `python -m orchestrator show RUN.json`: print a saved run trace as the timeline and final report that
-the run printed when it ended. `run --trace-out` and the demo write the file, but reading it back takes
-Python code. `RunTrace` mirrors the graph state, so `render_timeline` can be reused; it needs a conversion
-from `RunTrace` to the state, and exit code 2 with one line for a missing, damaged or newer file. Test that
-the output equals the original run's for both demo scenarios and for an interrupted run. Docker-free and
-model-free.
+Prepare the v1.0 release (Week 6), without tagging it: go through the ten points of the definition of done one
+by one against the code, write a `CHANGELOG.md` whose 1.0.0 entry lists what works and what has never run on a
+real model, and fix what the check finds. Look first at the README: "What exists today" is long and
+comes before the setup, so a short quick start (install, demo, `show`) should stand at the top. Docker-free and
+model-free. If Ollama is available by then, the live run comes first.
 
-(Done on 2026-12-29, the previous exact next step: a demo scenario in which recovery fails.)
+(Done on 2026-12-29, session 27, the previous exact next step: `show RUN.json`.)

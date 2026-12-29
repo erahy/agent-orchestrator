@@ -113,7 +113,8 @@ run has been verified yet. Everything marked *planned* below is not implemented.
   [ADR 0007](docs/adr/0007-run-trace-export-and-graph-doc.md).
 - **Command line** (`orchestrator.cli`): `python -m orchestrator run "<objective>"` runs an
   objective on the configured model server and prints the timeline and final report (see
-  [Using a real model](#using-a-real-model) and [ADR 0008](docs/adr/0008-run-command.md)).
+  [Using a real model](#using-a-real-model) and [ADR 0008](docs/adr/0008-run-command.md));
+  `python -m orchestrator show RUN.json` prints a saved run trace the same way.
 - **Structured logging** (`orchestrator.observability`): every log line of a run carries its run
   id, node, task id and attempt, also for parallel workers and for code that knows nothing about
   tasks, such as the provider's retry warnings. `run --log-format json` writes stderr as JSON
@@ -593,7 +594,16 @@ timeline contains no timestamps or durations, so two runs print the same text.
 
 prints the same timeline and also writes the run to `run.json` (one more line names the file).
 From code, `write_run_trace(state, path)` does the same for the final state of any run, and
-`load_run_trace(path)` returns it as a `RunTrace`:
+`load_run_trace(path)` returns it as a `RunTrace`. To read such a file as text, print it as the
+timeline and final report the run printed when it ended:
+
+```powershell
+.venv\Scripts\python -m orchestrator show run.json
+```
+
+It needs no settings and no model. For a run that was interrupted or reached its step limit, a note on
+stderr says so. The exit code is 0 when the run was shown, whatever its outcome, and 2 when the file is
+missing, damaged or from another trace version. In Python:
 
 ```python
 from pathlib import Path
@@ -758,7 +768,7 @@ src/orchestrator/
   schema.py                 domain models
   state.py                  LangGraph state and reducers
   graph.py                  graph assembly and run config
-  cli.py                    python -m orchestrator run "<objective>"
+  cli.py                    python -m orchestrator run "<objective>", show RUN.json
   observability.py          log context, JSON and text log formats
   timeline.py               plain-text timeline and final report of a run
   demo.py                   deterministic failure demo (python -m orchestrator.demo)
@@ -779,7 +789,7 @@ src/orchestrator/
   providers/scripted.py     ScriptedModel (deterministic replay, single or keyed scripts)
   providers/openai_compatible.py  OpenAICompatibleModel (/chat/completions over httpx)
   providers/factory.py      build_model(settings)
-  tracing/export.py         RunTrace, write_run_trace, load_run_trace (run.json)
+  tracing/export.py         RunTrace, write_run_trace, load_run_trace, restore_state (run.json)
   tracing/graph_doc.py      render_mermaid, python -m orchestrator.tracing.graph_doc
 docs/graph.md               generated Mermaid diagram of the graph, nodes and edges explained
 docs/adr/                   architecture decision records

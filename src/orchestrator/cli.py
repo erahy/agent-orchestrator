@@ -1,8 +1,11 @@
-"""Command line: ``python -m orchestrator run "<objective>"``.
+"""Command line: ``python -m orchestrator run "<objective>"`` and ``show RUN.json``.
 
-Runs an objective on the model configured by ``ORCH_MODEL_*``, prints the timeline and the final
-report, and optionally writes a run trace. The model server is checked before anything else, so a
-wrong URL or key is one line on stderr instead of a run full of failed calls.
+``run`` runs an objective on the model configured by ``ORCH_MODEL_*``, prints the timeline and the
+final report, and optionally writes a run trace. The model server is checked before anything else,
+so a wrong URL or key is one line on stderr instead of a run full of failed calls.
+
+``show`` prints a run trace written with ``--trace-out`` as the same timeline and final report. It
+needs no settings and no model.
 """
 
 import argparse
@@ -27,7 +30,12 @@ from orchestrator.schema import RunOutcome, StopReason
 from orchestrator.state import OrchestratorState
 from orchestrator.timeline import render_step, render_timeline
 from orchestrator.tools import default_tools
-from orchestrator.tracing.export import write_run_trace
+from orchestrator.tracing.export import (
+    RunTraceError,
+    load_run_trace,
+    restore_state,
+    write_run_trace,
+)
 
 logger = logging.getLogger("orchestrator.cli")
 
@@ -40,7 +48,8 @@ EXIT_COMPLETE: Final = 0
 EXIT_INCOMPLETE: Final = 1
 """The run ended with a partial or failed outcome, hit its step limit, or lost its trace file."""
 EXIT_NOT_STARTED: Final = 2
-"""Nothing ran: bad arguments or settings, or the model server is not usable."""
+"""Nothing ran: bad arguments or settings, or the model server is not usable. ``show``: the file
+is not a run trace this version reads."""
 EXIT_INTERRUPTED: Final = 130
 """Ctrl+C, before or during the run. What the run had done by then is printed and traced."""
 EXIT_TERMINATED: Final = 143
@@ -137,6 +146,16 @@ def _parser() -> argparse.ArgumentParser:
         default="text",
         help="json writes everything on stderr as one JSON object per line (default: text)",
     )
+    show = commands.add_parser(
+        "show",
+        help="Print a saved run trace as a timeline.",
+        description=(
+            "Prints the run in RUN.json, written by run --trace-out or by the demo, as the "
+            "timeline and final report the run printed when it ended. Exit codes: 0 the run was "
+            "shown, whatever its outcome, 2 the file cannot be read as a run trace."
+        ),
+    )
+    show.add_argument("path", type=Path, metavar="RUN.json", help="A run trace file.")
     return parser
 
 
@@ -155,6 +174,8 @@ def main(
         # finished run to a UnicodeEncodeError would be worse than an escape sequence.
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="backslashreplace")
+    if args.command == "show":
+        return _show(args.path, out, err)
     log_format: LogFormat = args.log_format
 
     def report(level: int, message: str) -> None:
@@ -169,6 +190,31 @@ def main(
     level = logging.INFO if args.verbose else logging.WARNING
     with logging_to(err, log_format=log_format, level=level):
         return _run(args.objective, args.trace_out, out, report, transport, progress)
+
+
+def _show(path: Path, out: TextIO, err: TextIO) -> int:
+    try:
+        run_trace = load_run_trace(path)
+    except (RunTraceError, OSError) as error:
+        print(f"error: cannot read the run trace: {error}", file=err)
+        return EXIT_NOT_STARTED
+    try:
+        timeline = render_timeline(restore_state(run_trace))
+    except (KeyError, ValueError) as error:
+        # The schema leaves event details open, so an edited file can load and still lack some.
+        print(
+            f"error: {path.name}: a trace event has a missing or unknown detail: {error}", file=err
+        )
+        return EXIT_NOT_STARTED
+    print(timeline, file=out)
+    if run_trace.stopped is StopReason.INTERRUPTED:
+        reason = "it was interrupted"
+    elif run_trace.stopped is StopReason.STEP_LIMIT:
+        reason = "it reached its limit of graph steps"
+    else:
+        return EXIT_COMPLETE
+    print(f"note: this run did not finish: {reason}", file=err)
+    return EXIT_COMPLETE
 
 
 def _run(

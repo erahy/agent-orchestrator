@@ -127,3 +127,18 @@ and edges do not depend on settings (the `reassign` edge exists even with
   checkpointed.
 - The file grows with the run (836 lines for the five-task demo); it is written in one piece at
   the end, not appended to while the run is in progress.
+
+## Addendum (2026-12-29): `show` prints a saved trace
+
+Reading a trace took Python code or a look at a thousand lines of JSON. `python -m orchestrator show RUN.json`
+prints it with the function that printed the run, `render_timeline`. That function reads a graph state, and
+the trace mirrors the state, so `restore_state` is the inverse of `build_run_trace` and nothing is rendered
+twice in two ways. Tests require the output to equal what the run printed, for both demo scenarios, an
+interrupted run and one that reached its step limit.
+
+- The exit code is 0 for any run that could be shown, also a `partial` or `failed` one: it reports on the
+  file, not on the run. A file that cannot be read gives 2 and one line.
+- Event details are an open mapping in the schema, so an edited file can load and still lack what the
+  timeline needs. That is also refused with one line.
+- The restored state is for reading. A run cannot be continued from it, because the state does not say which
+  node comes next.
