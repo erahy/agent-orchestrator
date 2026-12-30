@@ -7,127 +7,32 @@ breaks an objective into dependent tasks, workers run them in parallel, a judge 
 result, failed work is retried within fixed bounds, and a synthesizer reports accepted outputs
 alongside unresolved issues.
 
-**Status: early.** The planner, parallel workers, judge, bounded retries, planner reassignment of
-abandoned tasks, worker tool calls and the final synthesizer run end to end with deterministic
-scripted models, and `python -m orchestrator.demo` shows failure handling step by step. An
-OpenAI-compatible HTTP provider exists and is tested against a mocked endpoint only; no live model
-run has been verified yet. Everything marked *planned* below is not implemented.
+- **Failure is the main feature.** An exception, a timeout, invalid output, a refused tool call or a rejected
+  result is recorded with its cause, retried within a bound, and handed back to the planner when retries run out.
+- **Nothing loops forever.** Every model call, retry and reassignment has a limit, and a run that cannot recover
+  ends as `partial` or `failed` with the reasons.
+- **Every run can be read afterwards.** The state goes to one JSON trace, which `show` prints as a timeline.
 
-## What exists today
+**Not yet proven:** no live language model has run in this repository. The demo and the tests use scripted models,
+which replay prepared replies, and the OpenAI-compatible provider has only met mocked and scripted servers. See
+[CHANGELOG.md](CHANGELOG.md) for what works and what is unverified.
 
-- **Domain schema** (`orchestrator.schema`): `Task`, `Plan`, `TaskStatus`, `WorkerOutput`,
-  `WorkerResult`, `TaskFailure`, `PlannerFailure`, `JudgeOutput`, `JudgeVerdict`,
-  `ReviewFailure`, `Reassignment`, `TraceEvent`, and the synthesis models `SynthesisOutput`,
-  `FinalReport`, `UnresolvedIssue`. Pydantic v2, frozen, unknown fields rejected.
-- **Graph state** (`orchestrator.state`): a `TypedDict` with reducers so parallel nodes can
-  write results, statuses, failures and trace events in the same step without overwriting each
-  other. See [ADR 0001](docs/adr/0001-architecture-and-state-design.md).
-- **Dependency management** (`orchestrator.planning.dependencies`): validates a plan
-  (duplicate ids, unknown dependencies, self-dependencies, cycles with the cycle path),
-  computes topological layers, a task's ancestors, the ready set for given statuses, and tasks
-  blocked by an abandoned dependency.
-- **Provider abstraction** (`orchestrator.providers`): the `StructuredModel` protocol (messages
-  plus a Pydantic schema in, validated instance out) and `ScriptedModel`, a deterministic
-  provider for tests and demo mode. `ScriptedModel` is not an LLM; it replays pre-scripted
-  responses, including malformed output, exceptions and delayed (slow) responses. Scripts can
-  be keyed (for workers, by task id) so concurrent callers each replay their own script
-  whatever order they are scheduled in. `OpenAICompatibleModel` calls any OpenAI-compatible
-  `/chat/completions` endpoint (see [Using a real model](#using-a-real-model) and
-  [ADR 0005](docs/adr/0005-openai-compatible-provider.md)).
-- **Planner node** (`orchestrator.planning.planner`): asks the model for a `Plan`, validates
-  the schema and the dependency graph, records each rejected attempt as a `PlannerFailure`,
-  and re-asks up to a configured limit. A call that exceeds `ORCH_PLANNER_TIMEOUT_SECONDS` is
-  cancelled and counts as one of those attempts. It never raises for bad output.
-- **Workers** (`orchestrator.workers`): the scheduler node runs after the planner and after
-  each judge pass. It marks every ready task `running` and the graph fans them out with
-  `Send`, one worker per task. A worker gets only its task (including the tool names it may
-  use), its attempt number, the results of its direct dependencies plus any ancestor named in
-  its `context_keys`, and, on a revision, the judge's reasons. Each attempt runs under
-  `ORCH_WORKER_TIMEOUT_SECONDS`; a provider exception, a timeout or output that fails
-  validation becomes a `TaskFailure` (kind, error type, message, attempt) and the task is
-  marked `failed`, never crashing the run.
-- **Worker tools** (`orchestrator.tools`): a `Tool` base class (name, description, Pydantic input
-  model), a `ToolRegistry`, and two offline tools: `calculator` parses an arithmetic expression
-  with `ast` and never calls `eval` (bounded exponents, integer size and length);
-  `date_calculator` counts the days between two ISO dates or moves a date by years, months, weeks
-  and days. It never reads the clock, so a task that depends on today's date must state it.
-  With `build_graph(..., tools=default_tools())` (the `run` command does this), the planner sees
-  the registered tools and a plan or a replacement task naming any other tool is rejected and re-asked; a worker whose
-  task lists a registered tool runs a loop of turns: the model returns either a tool call or its
-  final output, at most `ORCH_MAX_TOOL_CALLS` calls (default 5) per attempt, all under the
-  attempt timeout. A forbidden tool, bad arguments or a tool error is reported back to the model,
-  not raised, and every call is a `tool_called` / `tool_failed` trace event shown in the
-  timeline. Without a registry, tool names stay plain text in the prompt. The failure demo runs
-  with `default_tools()`. See [ADR 0010](docs/adr/0010-worker-tools.md).
-- **Judge** (`orchestrator.judge`): runs once after every worker superstep and reviews each new
-  result concurrently, each call under `ORCH_JUDGE_TIMEOUT_SECONDS`. The model returns a
-  `JudgeOutput` (`accept`, `revise` with reasons, or `retry` with reasons); the orchestrator
-  stamps the task id and attempt onto it as a `JudgeVerdict`. If the review itself fails, the judge
-  is asked again, up to `ORCH_JUDGE_MAX_ATTEMPTS` calls per result (default 2). If none gives a
-  verdict, the result is kept, recorded as a `ReviewFailure` and reported as unreviewed. A failed
-  review never costs the worker a retry.
-- **Retry policy** (in the scheduler): a failed attempt and a rejected result are handled the
-  same way. The task becomes `retrying` while it has used fewer than
-  `ORCH_MAX_TASK_RETRIES + 1` attempts, otherwise `abandoned`; dependents never start on a
-  rejected result. Every decision is a trace event with its cause (`task_retry_scheduled`,
-  `task_abandoned`). See [ADR 0003](docs/adr/0003-judge-and-retries.md).
-- **Reassignment** (`orchestrator.planning.reassignment`): when a task is abandoned and its
-  lineage (the originally planned task and its replacements) has used fewer than
-  `ORCH_MAX_REASSIGNMENTS` replacements (default 1, 0 disables), the scheduler hands it to the
-  `reassign` node, which asks the planner's model for one replacement `Task`, giving it the
-  objective, the plan, the abandoned task and its failure history (failures and judge
-  rejections). A reply is used only if it is a valid `Task` with a new id, depends on no abandoned
-  task, names only registered tools (when the graph has a registry) and keeps the plan acyclic; it is inserted into the plan and the abandoned task's
-  dependants are re-pointed to it, so they run on its result. The abandoned task stays in the
-  plan as `abandoned`. After an unusable reply, an error or a timeout the planner is asked again, up
-  to `ORCH_PLANNER_MAX_ATTEMPTS` calls per abandoned task (default 2); an unusable reply goes back
-  with the reasons. If none is usable, `reassignment_failed` is recorded and the task and its
-  dependants are reported as before; a spent budget is recorded the same way, so a replacement of a
-  replacement cannot loop. See
-  [ADR 0006](docs/adr/0006-planner-reassignment.md).
-- **Synthesizer** (`orchestrator.synthesis`): runs once when nothing is left to dispatch. Only
-  results the judge accepted are given to the model, which returns a `SynthesisOutput`
-  (summary, what each result contributed, its own limitations). The orchestrator wraps it in a
-  `FinalReport` with an outcome (`complete`, `partial`, `failed`) and always appends the
-  unresolved issues it can determine itself: planning failure, abandoned tasks with their last
-  failure or rejection, blocked tasks, unreviewed results. The report lists every reassignment;
-  an abandoned task whose replacement was accepted is not an unresolved issue. A failed
-  synthesis call (exception, timeout under `ORCH_SYNTHESIZER_TIMEOUT_SECONDS`, invalid output,
-  or a contribution naming a task that was not accepted) is recorded in the trace and asked again,
-  up to `ORCH_SYNTHESIZER_MAX_ATTEMPTS` calls (default 2). If none succeeds, the run ends without a
-  summary and with one more unresolved issue, not a crash. See
-  [ADR 0004](docs/adr/0004-synthesizer.md).
-- **Graph** (`orchestrator.graph`):
-  `START -> planner -> scheduler -(Send)-> worker -> judge -> scheduler ... -> synthesizer -> END`,
-  with `scheduler -> reassign -> scheduler` when an abandoned task is handed to the planner,
-  run with a recursion limit taken from settings. Dependents of an abandoned task that is not
-  replaced are never dispatched; the `run_finished` trace event and the final report list them
-  as blocked.
-  See [ADR 0002](docs/adr/0002-worker-execution.md) and the generated diagram with an
-  explanation of every node and edge in [docs/graph.md](docs/graph.md).
-- **Run trace and graph diagram** (`orchestrator.tracing`): `write_run_trace(state, path)` writes
-  everything a run left in the state to one versioned JSON file and `load_run_trace(path)`
-  reads it back as a `RunTrace` (see [Run trace](#run-trace)); `render_mermaid(graph)` returns the
-  Mermaid source of the compiled graph, which a test keeps identical to the diagram in
-  [docs/graph.md](docs/graph.md). See
-  [ADR 0007](docs/adr/0007-run-trace-export-and-graph-doc.md).
-- **Command line** (`orchestrator.cli`): `python -m orchestrator run "<objective>"` runs an
-  objective on the configured model server and prints the timeline and final report (see
-  [Using a real model](#using-a-real-model) and [ADR 0008](docs/adr/0008-run-command.md));
-  `python -m orchestrator show RUN.json` prints a saved run trace the same way.
-- **Structured logging** (`orchestrator.observability`): every log line of a run carries its run
-  id, node, task id and attempt, also for parallel workers and for code that knows nothing about
-  tasks, such as the provider's retry warnings. `run --log-format json` writes stderr as JSON
-  lines. See [ADR 0009](docs/adr/0009-structured-logging.md).
-- **Settings** (`orchestrator.config`): `ORCH_*` environment variables, validated, including
-  the model endpoint for the HTTP provider. See
-  [`.env.example`](.env.example).
+## Quick start
 
-## Planned
+Needs Python 3.12 or newer, and no model server or key:
 
-- More tools; anything with side effects (HTTP, files) needs an idempotency rule first, because
-  a retried attempt calls its tools again
-- A verified live run against a real model (Ollama or a hosted API)
+```powershell
+git clone https://github.com/erahy/agent-orchestrator
+cd agent-orchestrator
+python -m venv .venv
+.venv\Scripts\python -m pip install -e ".[dev]"
+.venv\Scripts\python -m orchestrator.demo --trace-out runs\demo.json    # one run with every kind of failure
+.venv\Scripts\python -m orchestrator show runs\demo.json                # the same run, read back from its trace
+```
+
+The [failure demo](#failure-demo) explains what it prints. From there: [the graph](docs/graph.md),
+[an objective of your own on a real model](#using-a-real-model), or [a run that cannot
+recover](#when-recovery-fails).
 
 ## Setup
 
@@ -759,6 +664,122 @@ above. What to know when reading it:
   4 and `MalformedRunTraceError` for a file that is not JSON or does not match the schema
   (unknown keys included); both derive from `RunTraceError`.
 
+## What exists today, module by module
+
+- **Domain schema** (`orchestrator.schema`): `Task`, `Plan`, `TaskStatus`, `WorkerOutput`,
+  `WorkerResult`, `TaskFailure`, `PlannerFailure`, `JudgeOutput`, `JudgeVerdict`,
+  `ReviewFailure`, `Reassignment`, `TraceEvent`, and the synthesis models `SynthesisOutput`,
+  `FinalReport`, `UnresolvedIssue`. Pydantic v2, frozen, unknown fields rejected.
+- **Graph state** (`orchestrator.state`): a `TypedDict` with reducers so parallel nodes can
+  write results, statuses, failures and trace events in the same step without overwriting each
+  other. See [ADR 0001](docs/adr/0001-architecture-and-state-design.md).
+- **Dependency management** (`orchestrator.planning.dependencies`): validates a plan
+  (duplicate ids, unknown dependencies, self-dependencies, cycles with the cycle path),
+  computes topological layers, a task's ancestors, the ready set for given statuses, and tasks
+  blocked by an abandoned dependency.
+- **Provider abstraction** (`orchestrator.providers`): the `StructuredModel` protocol (messages
+  plus a Pydantic schema in, validated instance out) and `ScriptedModel`, a deterministic
+  provider for tests and demo mode. `ScriptedModel` is not an LLM; it replays pre-scripted
+  responses, including malformed output, exceptions and delayed (slow) responses. Scripts can
+  be keyed (for workers, by task id) so concurrent callers each replay their own script
+  whatever order they are scheduled in. `OpenAICompatibleModel` calls any OpenAI-compatible
+  `/chat/completions` endpoint (see [Using a real model](#using-a-real-model) and
+  [ADR 0005](docs/adr/0005-openai-compatible-provider.md)).
+- **Planner node** (`orchestrator.planning.planner`): asks the model for a `Plan`, validates
+  the schema and the dependency graph, records each rejected attempt as a `PlannerFailure`,
+  and re-asks up to a configured limit. A call that exceeds `ORCH_PLANNER_TIMEOUT_SECONDS` is
+  cancelled and counts as one of those attempts. It never raises for bad output.
+- **Workers** (`orchestrator.workers`): the scheduler node runs after the planner and after
+  each judge pass. It marks every ready task `running` and the graph fans them out with
+  `Send`, one worker per task. A worker gets only its task (including the tool names it may
+  use), its attempt number, the results of its direct dependencies plus any ancestor named in
+  its `context_keys`, and, on a revision, the judge's reasons. Each attempt runs under
+  `ORCH_WORKER_TIMEOUT_SECONDS`; a provider exception, a timeout or output that fails
+  validation becomes a `TaskFailure` (kind, error type, message, attempt) and the task is
+  marked `failed`, never crashing the run.
+- **Worker tools** (`orchestrator.tools`): a `Tool` base class (name, description, Pydantic input
+  model), a `ToolRegistry`, and two offline tools: `calculator` parses an arithmetic expression
+  with `ast` and never calls `eval` (bounded exponents, integer size and length);
+  `date_calculator` counts the days between two ISO dates or moves a date by years, months, weeks
+  and days. It never reads the clock, so a task that depends on today's date must state it.
+  With `build_graph(..., tools=default_tools())` (the `run` command does this), the planner sees
+  the registered tools and a plan or a replacement task naming any other tool is rejected and re-asked; a worker whose
+  task lists a registered tool runs a loop of turns: the model returns either a tool call or its
+  final output, at most `ORCH_MAX_TOOL_CALLS` calls (default 5) per attempt, all under the
+  attempt timeout. A forbidden tool, bad arguments or a tool error is reported back to the model,
+  not raised, and every call is a `tool_called` / `tool_failed` trace event shown in the
+  timeline. Without a registry, tool names stay plain text in the prompt. The failure demo runs
+  with `default_tools()`. See [ADR 0010](docs/adr/0010-worker-tools.md).
+- **Judge** (`orchestrator.judge`): runs once after every worker superstep and reviews each new
+  result concurrently, each call under `ORCH_JUDGE_TIMEOUT_SECONDS`. The model returns a
+  `JudgeOutput` (`accept`, `revise` with reasons, or `retry` with reasons); the orchestrator
+  stamps the task id and attempt onto it as a `JudgeVerdict`. If the review itself fails, the judge
+  is asked again, up to `ORCH_JUDGE_MAX_ATTEMPTS` calls per result (default 2). If none gives a
+  verdict, the result is kept, recorded as a `ReviewFailure` and reported as unreviewed. A failed
+  review never costs the worker a retry.
+- **Retry policy** (in the scheduler): a failed attempt and a rejected result are handled the
+  same way. The task becomes `retrying` while it has used fewer than
+  `ORCH_MAX_TASK_RETRIES + 1` attempts, otherwise `abandoned`; dependents never start on a
+  rejected result. Every decision is a trace event with its cause (`task_retry_scheduled`,
+  `task_abandoned`). See [ADR 0003](docs/adr/0003-judge-and-retries.md).
+- **Reassignment** (`orchestrator.planning.reassignment`): when a task is abandoned and its
+  lineage (the originally planned task and its replacements) has used fewer than
+  `ORCH_MAX_REASSIGNMENTS` replacements (default 1, 0 disables), the scheduler hands it to the
+  `reassign` node, which asks the planner's model for one replacement `Task`, giving it the
+  objective, the plan, the abandoned task and its failure history (failures and judge
+  rejections). A reply is used only if it is a valid `Task` with a new id, depends on no abandoned
+  task, names only registered tools (when the graph has a registry) and keeps the plan acyclic; it is inserted into the plan and the abandoned task's
+  dependants are re-pointed to it, so they run on its result. The abandoned task stays in the
+  plan as `abandoned`. After an unusable reply, an error or a timeout the planner is asked again, up
+  to `ORCH_PLANNER_MAX_ATTEMPTS` calls per abandoned task (default 2); an unusable reply goes back
+  with the reasons. If none is usable, `reassignment_failed` is recorded and the task and its
+  dependants are reported as before; a spent budget is recorded the same way, so a replacement of a
+  replacement cannot loop. See
+  [ADR 0006](docs/adr/0006-planner-reassignment.md).
+- **Synthesizer** (`orchestrator.synthesis`): runs once when nothing is left to dispatch. Only
+  results the judge accepted are given to the model, which returns a `SynthesisOutput`
+  (summary, what each result contributed, its own limitations). The orchestrator wraps it in a
+  `FinalReport` with an outcome (`complete`, `partial`, `failed`) and always appends the
+  unresolved issues it can determine itself: planning failure, abandoned tasks with their last
+  failure or rejection, blocked tasks, unreviewed results. The report lists every reassignment;
+  an abandoned task whose replacement was accepted is not an unresolved issue. A failed
+  synthesis call (exception, timeout under `ORCH_SYNTHESIZER_TIMEOUT_SECONDS`, invalid output,
+  or a contribution naming a task that was not accepted) is recorded in the trace and asked again,
+  up to `ORCH_SYNTHESIZER_MAX_ATTEMPTS` calls (default 2). If none succeeds, the run ends without a
+  summary and with one more unresolved issue, not a crash. See
+  [ADR 0004](docs/adr/0004-synthesizer.md).
+- **Graph** (`orchestrator.graph`):
+  `START -> planner -> scheduler -(Send)-> worker -> judge -> scheduler ... -> synthesizer -> END`,
+  with `scheduler -> reassign -> scheduler` when an abandoned task is handed to the planner,
+  run with a recursion limit taken from settings. Dependents of an abandoned task that is not
+  replaced are never dispatched; the `run_finished` trace event and the final report list them
+  as blocked.
+  See [ADR 0002](docs/adr/0002-worker-execution.md) and the generated diagram with an
+  explanation of every node and edge in [docs/graph.md](docs/graph.md).
+- **Run trace and graph diagram** (`orchestrator.tracing`): `write_run_trace(state, path)` writes
+  everything a run left in the state to one versioned JSON file and `load_run_trace(path)`
+  reads it back as a `RunTrace` (see [Run trace](#run-trace)); `render_mermaid(graph)` returns the
+  Mermaid source of the compiled graph, which a test keeps identical to the diagram in
+  [docs/graph.md](docs/graph.md). See
+  [ADR 0007](docs/adr/0007-run-trace-export-and-graph-doc.md).
+- **Command line** (`orchestrator.cli`): `python -m orchestrator run "<objective>"` runs an
+  objective on the configured model server and prints the timeline and final report (see
+  [Using a real model](#using-a-real-model) and [ADR 0008](docs/adr/0008-run-command.md));
+  `python -m orchestrator show RUN.json` prints a saved run trace the same way.
+- **Structured logging** (`orchestrator.observability`): every log line of a run carries its run
+  id, node, task id and attempt, also for parallel workers and for code that knows nothing about
+  tasks, such as the provider's retry warnings. `run --log-format json` writes stderr as JSON
+  lines. See [ADR 0009](docs/adr/0009-structured-logging.md).
+- **Settings** (`orchestrator.config`): `ORCH_*` environment variables, validated, including
+  the model endpoint for the HTTP provider. See
+  [`.env.example`](.env.example).
+
+## Planned
+
+- More tools; anything with side effects (HTTP, files) needs an idempotency rule first, because
+  a retried attempt calls its tools again
+- A verified live run against a real model (Ollama or a hosted API)
+
 ## Layout
 
 ```
@@ -791,6 +812,7 @@ src/orchestrator/
   providers/factory.py      build_model(settings)
   tracing/export.py         RunTrace, write_run_trace, load_run_trace, restore_state (run.json)
   tracing/graph_doc.py      render_mermaid, python -m orchestrator.tracing.graph_doc
+CHANGELOG.md                what works, what is unverified
 docs/graph.md               generated Mermaid diagram of the graph, nodes and edges explained
 docs/adr/                   architecture decision records
 tests/

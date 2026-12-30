@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-29 (session 27)
+Last updated: 2026-12-30 (session 28)
 
 ## Objective
 
@@ -97,7 +97,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`, read back by `show`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server) |
-| 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, CI on GitHub Actions, Docker image for the demo and `run`, `docker stop` keeps a run's state on Linux; no release) |
+| 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, CI on GitHub Actions, Docker image for the demo and `run`, `docker stop` keeps a run's state on Linux; quick start and `CHANGELOG.md`; no release) |
 | – | Worker tools | Done for offline tools (ADR 0010: registry, check of plans and replacement tasks, bounded tool loop, calculator, date calculator; the calculator is shown in the failure demo); no tool with side effects |
 | – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP and a scripted localhost server, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
@@ -272,6 +272,27 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   early gets a note on stderr; a missing, damaged, edited or newer file is one line and exit code 2. 7 new test
   cases; ADR 0007 addendum.
 
+- 2026-12-30 (session 28): release preparation, no tag. README: quick start and a plain statement of what has never
+  run on a real model at the top, the module list moved below the run trace. New `CHANGELOG.md` with what works, what
+  is unverified and the known limits. `tests/test_documentation.py` (6 test cases): `.env.example` names every
+  setting with its real default, the "Running a plan" example prints what its comments say, links and section
+  anchors exist, and the version is the same in `pyproject.toml` and the package.
+
+## Definition of done, checked on 2026-12-30
+
+| # | Point | State |
+|---|---|---|
+| 1 | Working end-to-end implementation | Met with scripted models and a scripted HTTP server; **open** for a real model |
+| 2 | Documented architecture | Met (ADRs 0001-0010, `docs/graph.md` kept in sync by a test) |
+| 3 | Reproducible setup | Met (README, Docker image built in CI); dependency ranges, no lock file |
+| 4 | Automated tests of critical functions | Met (see Test status) |
+| 5 | Error handling and logging | Met (failures as data, text and JSON logs) |
+| 6 | Runnable demonstration | Met (two scenarios, output compared with the README) |
+| 7 | Limits and trade-offs documented | Met (`CHANGELOG.md`, this file, ADRs) |
+| 8 | Complete README with examples | Met; the Python example is now run by a test |
+| 9 | No placeholders for advertised functions | Met (no TODO, stub or fake provider in `src`) |
+| 10 | Stable versioned release | **Open**: version 0.1.0, no tag (needs the owner's sign-off); no LICENSE file (the owner's choice) |
+
 ## Known bugs and limitations
 
 - `show` reads only the current `schema_version`, like `load_run_trace`, and cannot tell Ctrl+C from SIGTERM.
@@ -333,6 +354,9 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-30 (session 28): `pytest` 539 passed and 5 skipped (SIGTERM on Windows; CI runs them), run as parallel
+parts; ruff, ruff format, mypy (34 source files) clean. No live model run.
 
 2026-12-29 (session 27): `pytest` 533 passed, 5 skipped (SIGTERM tests, POSIX-only), run as two parallel
 parts, `ruff check`, `ruff format --check`, `mypy src` (34 source files) clean; `show` run by hand on a
@@ -486,14 +510,17 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 1. A live run against Ollama once it is installed with a model pulled (user action), with timeouts
    suited to a local CPU model; it would be the first test of the `WorkerTurn` format on a model.
-2. Release preparation (see the exact next step).
+2. The version bump and tag, once the owner agrees (see the exact next step).
 
 ## Exact next step
 
-Prepare the v1.0 release (Week 6), without tagging it: go through the ten points of the definition of done one
-by one against the code, write a `CHANGELOG.md` whose 1.0.0 entry lists what works and what has never run on a
-real model, and fix what the check finds. Look first at the README: "What exists today" is long and
-comes before the setup, so a short quick start (install, demo, `show`) should stand at the top. Docker-free and
-model-free. If Ollama is available by then, the live run comes first.
+If Ollama is available: a live run of `run` with timeouts for a local CPU model, first with `json_schema`, then
+`json_object`; record what the planner, workers and judge got wrong, and fix the defaults it shows to be wrong.
+Without it: a third end-to-end scenario for the integration milestone (Week 5), the `run` command as a process
+against the scripted HTTP server with a worker that fails and is reassigned, checked through `show` on its trace.
+For the release itself, set the version to 1.0.0 in `pyproject.toml` and `orchestrator/__init__.py`, date the
+`CHANGELOG.md` entry, and tag, all only after the owner's sign-off.
+
+(Done on 2026-12-30, session 28, the previous exact next step: release preparation without a tag.)
 
 (Done on 2026-12-29, session 27, the previous exact next step: `show RUN.json`.)
