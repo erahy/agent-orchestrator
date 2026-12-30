@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-30 (session 28)
+Last updated: 2026-12-30 (session 29)
 
 ## Objective
 
@@ -96,7 +96,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 10 | Deterministic failure simulation | Done (`python -m orchestrator.demo`: exception, timeout, invalid output, revise, abandon -> reassign -> recovered dependant, refused tool call -> calculator call; `--scenario unrecovered`: abandoned replacement, spent budget, blocked dependant, outcome `partial`) |
 | 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`, read back by `show`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
-| 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server) |
+| 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server, also with a worker that fails for good and is reassigned, read back by `show`) |
 | 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, CI on GitHub Actions, Docker image for the demo and `run`, `docker stop` keeps a run's state on Linux; quick start and `CHANGELOG.md`; no release) |
 | – | Worker tools | Done for offline tools (ADR 0010: registry, check of plans and replacement tasks, bounded tool loop, calculator, date calculator; the calculator is shown in the failure demo); no tool with side effects |
 | – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP and a scripted localhost server, no live run yet |
@@ -239,7 +239,7 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
 ## Remaining tasks
 
 - A live run against Ollama (or any OpenAI-compatible server) once one is available here.
-- More tools (side-effect tools need an idempotency rule first), more end-to-end tests.
+- More tools (side-effect tools need an idempotency rule first).
 
 - 2026-12-23 (session 23): a failed review is asked again, up to `ORCH_JUDGE_MAX_ATTEMPTS` calls per
   result (default 2, 1-5), each under its own timeout, without delaying the other reviews. An invalid
@@ -277,6 +277,12 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   is unverified and the known limits. `tests/test_documentation.py` (6 test cases): `.env.example` names every
   setting with its real default, the "Running a plan" example prints what its comments say, links and section
   anchors exist, and the version is the same in `pyproject.toml` and the package.
+
+- 2026-12-30 (session 29): `tests/test_end_to_end.py`: `run` and `show` as two processes over real HTTP against a
+  scripted server. One task fails twice (HTTP 500, then a reply that is not JSON) and is abandoned, the planner's first
+  replacement is refused and corrected, the judge sends its result back once, and the run ends `complete`. The same
+  server with `ORCH_MAX_REASSIGNMENTS=0` ends `partial` with exit code 1. `show` prints both runs as `run` did. The
+  tests' HTTP servers now share one helper (`tests/fake_server.py`, `serve`). 2 new test cases, no change in `src`.
 
 ## Definition of done, checked on 2026-12-30
 
@@ -354,6 +360,9 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2026-12-30 (session 29): `pytest` 541 passed and 5 skipped (SIGTERM on Windows; CI runs them), run as parallel
+parts; ruff, ruff format, mypy (34 source files) clean. No live model run.
 
 2026-12-30 (session 28): `pytest` 539 passed and 5 skipped (SIGTERM on Windows; CI runs them), run as parallel
 parts; ruff, ruff format, mypy (34 source files) clean. No live model run.
@@ -516,11 +525,14 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 If Ollama is available: a live run of `run` with timeouts for a local CPU model, first with `json_schema`, then
 `json_object`; record what the planner, workers and judge got wrong, and fix the defaults it shows to be wrong.
-Without it: a third end-to-end scenario for the integration milestone (Week 5), the `run` command as a process
-against the scripted HTTP server with a worker that fails and is reassigned, checked through `show` on its trace.
+Without it no feature is missing for 1.0, so do not add one for the sake of it: a short `docs/architecture.md` that
+walks one failing task through the state (statuses, failures, verdicts, reassignments), linked from the README beside
+`docs/graph.md`, is the one Week 6 item left.
 For the release itself, set the version to 1.0.0 in `pyproject.toml` and `orchestrator/__init__.py`, date the
 `CHANGELOG.md` entry, and tag, all only after the owner's sign-off.
 
-(Done on 2026-12-30, session 28, the previous exact next step: release preparation without a tag.)
+(Done on 2026-12-30, session 29, the previous exact next step: the end-to-end run with a reassigned worker.)
+
+(Done on 2026-12-30, session 28: release preparation without a tag.)
 
 (Done on 2026-12-29, session 27, the previous exact next step: `show RUN.json`.)

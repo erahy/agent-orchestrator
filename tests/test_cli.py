@@ -9,7 +9,6 @@ import subprocess
 import sys
 import threading
 from collections.abc import Awaitable, Callable, Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
@@ -25,7 +24,7 @@ from orchestrator.cli import (
 )
 from orchestrator.schema import RunOutcome, StopReason, TaskStatus
 from orchestrator.tracing import load_run_trace
-from tests.fake_server import ClosingTransport, FakeServer, reply
+from tests.fake_server import ClosingTransport, FakeServer, reply, serve
 
 type Handler = Callable[[httpx.Request], httpx.Response]
 type AsyncHandler = Callable[[httpx.Request], Awaitable[httpx.Response]]
@@ -501,34 +500,9 @@ def test_json_log_format_covers_refusals() -> None:
 
 @pytest.fixture
 def http_server() -> Iterator[str]:
-    """:class:`FakeServer` behind a real socket on 127.0.0.1; yields its base URL."""
-    fake = FakeServer()
-
-    class RequestHandler(BaseHTTPRequestHandler):
-        def _answer(self) -> None:
-            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            response = fake(
-                httpx.Request(self.command, f"http://llm.test{self.path}", content=body)
-            )
-            self.send_response(response.status_code)
-            self.send_header("Content-Length", str(len(response.content)))
-            self.end_headers()
-            self.wfile.write(response.content)
-
-        do_GET = do_POST = _answer  # noqa: N815
-
-        def log_message(self, format: str, *args: object) -> None:
-            """Keep the test output clean."""
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), RequestHandler)
-    thread = threading.Thread(target=server.serve_forever)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1"
-    finally:
-        server.shutdown()
-        thread.join()
-        server.server_close()
+    """:class:`FakeServer` behind a real socket; yields its base URL."""
+    with serve(FakeServer()) as url:
+        yield url
 
 
 def test_module_runs_an_objective_over_real_http(http_server: str, tmp_path: Path) -> None:
@@ -564,36 +538,18 @@ def hanging_server() -> Iterator[tuple[str, threading.Event]]:
     fake = FakeServer()
     arrived, release = threading.Event(), threading.Event()
 
-    class RequestHandler(BaseHTTPRequestHandler):
-        def _answer(self) -> None:
-            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            if b"Task id: brief" in body and b"WorkerOutput" in body:
-                arrived.set()
-                release.wait(timeout=60)
-                return
-            response = fake(
-                httpx.Request(self.command, f"http://llm.test{self.path}", content=body)
-            )
-            self.send_response(response.status_code)
-            self.send_header("Content-Length", str(len(response.content)))
-            self.end_headers()
-            self.wfile.write(response.content)
+    def handler(request: httpx.Request) -> httpx.Response | None:
+        if b"Task id: brief" in request.content and b"WorkerOutput" in request.content:
+            arrived.set()
+            release.wait(timeout=60)
+            return None
+        return fake(request)
 
-        do_GET = do_POST = _answer  # noqa: N815
-
-        def log_message(self, format: str, *args: object) -> None:
-            """Keep the test output clean."""
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), RequestHandler)
-    thread = threading.Thread(target=server.serve_forever)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_port}/v1", arrived
-    finally:
-        release.set()
-        server.shutdown()
-        thread.join()
-        server.server_close()
+    with serve(handler) as url:
+        try:
+            yield url, arrived
+        finally:
+            release.set()
 
 
 @posix_only
