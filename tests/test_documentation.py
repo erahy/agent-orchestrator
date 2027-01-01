@@ -51,7 +51,9 @@ def test_the_readme_example_prints_what_its_comments_say(
     ]
 
 
-@pytest.mark.parametrize("name", ["README.md", "CHANGELOG.md", "docs/graph.md"])
+@pytest.mark.parametrize(
+    "name", ["README.md", "CHANGELOG.md", "docs/architecture.md", "docs/graph.md"]
+)
 def test_links_to_files_and_sections_exist(name: str) -> None:
     text = read(name)
     prose = re.sub(r"^```.*?^```$", "", text, flags=re.DOTALL | re.MULTILINE)

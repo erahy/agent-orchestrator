@@ -30,7 +30,8 @@ python -m venv .venv
 .venv\Scripts\python -m orchestrator show runs\demo.json                # the same run, read back from its trace
 ```
 
-The [failure demo](#failure-demo) explains what it prints. From there: [the graph](docs/graph.md),
+The [failure demo](#failure-demo) explains what it prints. From there: [one failing task,
+step by step](docs/architecture.md#one-failing-task-step-by-step), [the graph](docs/graph.md),
 [an objective of your own on a real model](#using-a-real-model), or [a run that cannot
 recover](#when-recovery-fails).
 
@@ -813,6 +814,7 @@ src/orchestrator/
   tracing/export.py         RunTrace, write_run_trace, load_run_trace, restore_state (run.json)
   tracing/graph_doc.py      render_mermaid, python -m orchestrator.tracing.graph_doc
 CHANGELOG.md                what works, what is unverified
+docs/architecture.md        the state, one failing task step by step, modules and what they use
 docs/graph.md               generated Mermaid diagram of the graph, nodes and edges explained
 docs/adr/                   architecture decision records
 tests/

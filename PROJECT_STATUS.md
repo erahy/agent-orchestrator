@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2026-12-30 (session 29)
+Last updated: 2027-01-01 (session 30)
 
 ## Objective
 
@@ -97,7 +97,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`, read back by `show`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server, also with a worker that fails for good and is reassigned, read back by `show`) |
-| 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, CI on GitHub Actions, Docker image for the demo and `run`, `docker stop` keeps a run's state on Linux; quick start and `CHANGELOG.md`; no release) |
+| 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, `docs/architecture.md`, CI on GitHub Actions, Docker image for the demo and `run`, `docker stop` keeps a run's state on Linux; quick start and `CHANGELOG.md`; no release) |
 | – | Worker tools | Done for offline tools (ADR 0010: registry, check of plans and replacement tasks, bounded tool loop, calculator, date calculator; the calculator is shown in the failure demo); no tool with side effects |
 | – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP and a scripted localhost server, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
@@ -284,12 +284,18 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   server with `ORCH_MAX_REASSIGNMENTS=0` ends `partial` with exit code 1. `show` prints both runs as `run` did. The
   tests' HTTP servers now share one helper (`tests/fake_server.py`, `serve`). 2 new test cases, no change in `src`.
 
-## Definition of done, checked on 2026-12-30
+- 2027-01-01 (session 30): `docs/architecture.md`: the state keys with who writes them and how they merge, the statuses of a
+  task as a diagram, the demo's `prices` task through all 20 steps of its run, what bounds every loop, and the modules
+  with what they use. `tests/test_architecture.py` (5 test cases) compares the module table with the imports, the keys
+  with `OrchestratorState`, the diagram with `TaskStatus`, the settings named, and every row of the walkthrough with a
+  real demo run. Linked from the README. No change in `src`.
+
+## Definition of done, checked on 2026-12-30, updated 2027-01-01
 
 | # | Point | State |
 |---|---|---|
 | 1 | Working end-to-end implementation | Met with scripted models and a scripted HTTP server; **open** for a real model |
-| 2 | Documented architecture | Met (ADRs 0001-0010, `docs/graph.md` kept in sync by a test) |
+| 2 | Documented architecture | Met (`docs/architecture.md` and `docs/graph.md`, both kept in sync by tests, ADRs 0001-0010) |
 | 3 | Reproducible setup | Met (README, Docker image built in CI); dependency ranges, no lock file |
 | 4 | Automated tests of critical functions | Met (see Test status) |
 | 5 | Error handling and logging | Met (failures as data, text and JSON logs) |
@@ -360,6 +366,9 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2027-01-01 (session 30): `pytest` 547 passed and 5 skipped (SIGTERM on Windows; CI runs them), run as two
+parallel parts; ruff, ruff format, mypy (34 source files) clean. No live model run.
 
 2026-12-30 (session 29): `pytest` 541 passed and 5 skipped (SIGTERM on Windows; CI runs them), run as parallel
 parts; ruff, ruff format, mypy (34 source files) clean. No live model run.
@@ -525,13 +534,15 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 If Ollama is available: a live run of `run` with timeouts for a local CPU model, first with `json_schema`, then
 `json_object`; record what the planner, workers and judge got wrong, and fix the defaults it shows to be wrong.
-Without it no feature is missing for 1.0, so do not add one for the sake of it: a short `docs/architecture.md` that
-walks one failing task through the state (statuses, failures, verdicts, reassignments), linked from the README beside
-`docs/graph.md`, is the one Week 6 item left.
+Without it no feature is missing for 1.0, so do not add one for the sake of it. The one gap left is a setup
+with pinned versions: the dependency ranges in `pyproject.toml` are open and nothing records which
+versions the suite passed with (definition of done, point 3). A constraints file that CI installs with would close it.
 For the release itself, set the version to 1.0.0 in `pyproject.toml` and `orchestrator/__init__.py`, date the
 `CHANGELOG.md` entry, and tag, all only after the owner's sign-off.
 
-(Done on 2026-12-30, session 29, the previous exact next step: the end-to-end run with a reassigned worker.)
+(Done on 2027-01-01, session 30, the previous exact next step: `docs/architecture.md`.)
+
+(Done on 2026-12-30, session 29, the earlier exact next step: the end-to-end run with a reassigned worker.)
 
 (Done on 2026-12-30, session 28: release preparation without a tag.)
 
