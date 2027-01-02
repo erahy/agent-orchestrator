@@ -25,7 +25,7 @@ Needs Python 3.12 or newer, and no model server or key:
 git clone https://github.com/erahy/agent-orchestrator
 cd agent-orchestrator
 python -m venv .venv
-.venv\Scripts\python -m pip install -e ".[dev]"
+.venv\Scripts\python -m pip install -e ".[dev]" -c constraints.txt
 .venv\Scripts\python -m orchestrator.demo --trace-out runs\demo.json    # one run with every kind of failure
 .venv\Scripts\python -m orchestrator show runs\demo.json                # the same run, read back from its trace
 ```
@@ -42,10 +42,14 @@ From the repository root on Windows:
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\python -m pip install -e ".[dev]"
+.venv\Scripts\python -m pip install -e ".[dev]" -c constraints.txt
 ```
 
 On macOS/Linux use `.venv/bin/python` instead of `.venv\Scripts\python`.
+
+`constraints.txt` pins the versions the checks last passed with, and CI and the Docker image install the
+same ones. Without `-c constraints.txt`, pip takes the newest versions that the ranges in
+`pyproject.toml` allow.
 
 ## Commands
 
@@ -814,6 +818,7 @@ src/orchestrator/
   tracing/export.py         RunTrace, write_run_trace, load_run_trace, restore_state (run.json)
   tracing/graph_doc.py      render_mermaid, python -m orchestrator.tracing.graph_doc
 CHANGELOG.md                what works, what is unverified
+constraints.txt             the versions the checks last passed with
 docs/architecture.md        the state, one failing task step by step, modules and what they use
 docs/graph.md               generated Mermaid diagram of the graph, nodes and edges explained
 docs/adr/                   architecture decision records

@@ -1,6 +1,6 @@
 # Project Status: agent-orchestrator
 
-Last updated: 2027-01-01 (session 30)
+Last updated: 2027-01-02 (session 31)
 
 ## Objective
 
@@ -97,7 +97,7 @@ review failures and trace append-only; `objective`/`plan`/`final_report` last va
 | 11 | Execution tracing | Done (TraceEvent list in state; versioned `run.json` export, `demo --trace-out`, read back by `show`; JSON or text logs tagged with run, node, task and attempt, ADR 0009) |
 | 12 | Graph visualization | Done (`docs/graph.md` generated from the compiled graph, kept in sync by a test) |
 | 13 | Integration and end-to-end tests | Partial (graph runs: layers, timeouts, parallelism, retry-then-success, revise with feedback, budget exhausted, judge failure, final report; the `run` command as a process against a scripted HTTP server, also with a worker that fails for good and is reassigned, read back by `show`) |
-| 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, `docs/architecture.md`, CI on GitHub Actions, Docker image for the demo and `run`, `docker stop` keeps a run's state on Linux; quick start and `CHANGELOG.md`; no release) |
+| 14 | Documentation and deployment | Partial (README, ADRs 0001-0010, graph doc, `docs/architecture.md`, CI on GitHub Actions, Docker image for the demo and `run`, `docker stop` keeps a run's state on Linux; quick start and `CHANGELOG.md`; `constraints.txt` for CI and the image; no release) |
 | – | Worker tools | Done for offline tools (ADR 0010: registry, check of plans and replacement tasks, bounded tool loop, calculator, date calculator; the calculator is shown in the failure demo); no tool with side effects |
 | – | Real model provider | Done in code (OpenAI-compatible, ADR 0005); tested with mocked HTTP and a scripted localhost server, no live run yet |
 | – | Final synthesizer (project requirement 5) | Done (ADR 0004) |
@@ -290,13 +290,20 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   with `OrchestratorState`, the diagram with `TaskStatus`, the settings named, and every row of the walkthrough with a
   real demo run. Linked from the README. No change in `src`.
 
-## Definition of done, checked on 2026-12-30, updated 2027-01-01
+- 2027-01-02 (session 31): `constraints.txt` with the exact version of every installed package, direct or not. CI and
+  the README install with it, and CI fails if a package is installed that the file does not pin. The versions are
+  those of the green CI runs of 2027-01-01 (the same on Python 3.12 and 3.14), then checked on Windows in a new
+  environment. `tests/test_constraints.py` (4 test cases): every direct dependency has a pin within its range,
+  and no documented install leaves the file out. No change in `src`. The image installs with the same
+  file; it was not built locally (Docker Desktop off), CI builds it.
+
+## Definition of done, checked on 2026-12-30, updated 2027-01-02
 
 | # | Point | State |
 |---|---|---|
 | 1 | Working end-to-end implementation | Met with scripted models and a scripted HTTP server; **open** for a real model |
 | 2 | Documented architecture | Met (`docs/architecture.md` and `docs/graph.md`, both kept in sync by tests, ADRs 0001-0010) |
-| 3 | Reproducible setup | Met (README, Docker image built in CI); dependency ranges, no lock file |
+| 3 | Reproducible setup | Met (README, Docker image built in CI, pinned versions in `constraints.txt`) |
 | 4 | Automated tests of critical functions | Met (see Test status) |
 | 5 | Error handling and logging | Met (failures as data, text and JSON logs) |
 | 6 | Runnable demonstration | Met (two scenarios, output compared with the README) |
@@ -346,8 +353,9 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   abandoned. The judge sees
   the final output, not the tool transcript. Tool results go into the trace verbatim (cut at 500
   characters). The `WorkerTurn` format has never met a real model.
-- The image installs the dependency ranges of `pyproject.toml`, not a lock file, so two builds can
-  differ. On Linux a mounted trace folder must be writable for user id 10001.
+- CI installs `constraints.txt` only, so a new release of a dependency that breaks something is noticed when the
+  file is refreshed, not before. The build backend (hatchling) is not pinned, and the pins carry no hashes.
+- The base image is the moving tag `python:3.12-slim`. On Linux a mounted trace folder must be writable for user id 10001.
 - `task_script_key` relies on the first line of worker and judge prompts (`Task id: <id>`).
 - The OpenAI-compatible provider has never been run against a live server (no Ollama or API key
   on this PC). Whether Ollama accepts `response_format: json_schema` is unverified; fall back with
@@ -366,6 +374,9 @@ and the synthesizer were scheduled for Weeks 2–4. Still missing for the Defini
   filtered by message in pytest config.
 
 ## Test status
+
+2027-01-02 (session 31): `pytest` 551 passed and 5 skipped (SIGTERM on Windows; CI runs them), run as parallel
+parts; ruff, ruff format, mypy (34 source files) clean, all on the versions in `constraints.txt`. No live model run.
 
 2027-01-01 (session 30): `pytest` 547 passed and 5 skipped (SIGTERM on Windows; CI runs them), run as two
 parallel parts; ruff, ruff format, mypy (34 source files) clean. No live model run.
@@ -534,9 +545,8 @@ langgraph 1.2.25, langchain-core 1.8.5, Python 3.14 on Windows 11.
 
 If Ollama is available: a live run of `run` with timeouts for a local CPU model, first with `json_schema`, then
 `json_object`; record what the planner, workers and judge got wrong, and fix the defaults it shows to be wrong.
-Without it no feature is missing for 1.0, so do not add one for the sake of it. The one gap left is a setup
-with pinned versions: the dependency ranges in `pyproject.toml` are open and nothing records which
-versions the suite passed with (definition of done, point 3). A constraints file that CI installs with would close it.
+Without it no feature is missing for 1.0, so do not add one for the sake of it. The pinned versions, the
+last gap that needed neither a model nor the owner, were added on 2027-01-02 (session 31).
 For the release itself, set the version to 1.0.0 in `pyproject.toml` and `orchestrator/__init__.py`, date the
 `CHANGELOG.md` entry, and tag, all only after the owner's sign-off.
 

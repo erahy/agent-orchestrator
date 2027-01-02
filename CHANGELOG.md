@@ -24,6 +24,8 @@ Checked by the test suite on Windows and in CI on Ubuntu (Python 3.12 and 3.14),
   node, task and attempt.
 - **Interrupted runs**: Ctrl+C, SIGTERM (Linux and macOS) and the step limit keep the work done so far.
 - **Docker image** for the demo and the `run` command, built and run in CI.
+- **Pinned versions**: `constraints.txt` holds the versions the checks last passed with, and CI and the image install
+  them.
 
 ### Unverified
 
